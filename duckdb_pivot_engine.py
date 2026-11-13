@@ -173,7 +173,7 @@ def build_pivot_sql(
         raise ValueError("At least one Value metric must be selected.")
 
     # Determine whether administrative mapping join is needed
-    admin_fields = {'ZONE_NAME', 'CIRCLE_NAME', 'DIVISION_NAME', 'DISTRICT'}
+    admin_fields = {'DISCOM', 'ZONE_NAME', 'CIRCLE_NAME', 'DIVISION_NAME', 'DISTRICT'}
     all_requested_fields = set(row_fields) | ({col_field} if col_field else set())
     if filters:
         for f in filters:
@@ -193,10 +193,10 @@ def build_pivot_sql(
     # Helper to qualify field names
     def qualify_field(f_name):
         f_upper = f_name.upper()
-        if f_upper in admin_fields:
+        if f_upper in {'ZONE_NAME', 'CIRCLE_NAME', 'DIVISION_NAME', 'DISTRICT'}:
             return f"COALESCE(m.{f_upper}, 'Unmapped') AS {f_upper}", f"COALESCE(m.{f_upper}, 'Unmapped')"
         elif f_upper == 'DISCOM':
-            # DISCOM can be taken from folder/filename or mapping
+            # DISCOM derived cleanly from mapping or standard division code prefix
             return "COALESCE(m.DISCOM, CASE WHEN d.DIV_CODE LIKE 'DIV1%' THEN 'PVVNL' WHEN d.DIV_CODE LIKE 'DIV2%' THEN 'DVVNL' WHEN d.DIV_CODE LIKE 'DIV3%' THEN 'MVVNL' WHEN d.DIV_CODE LIKE 'DIV4%' THEN 'PuVVNL' WHEN d.DIV_CODE LIKE 'DIV5%' THEN 'KESCO' ELSE 'OTHER' END) AS DISCOM", "COALESCE(m.DISCOM, CASE WHEN d.DIV_CODE LIKE 'DIV1%' THEN 'PVVNL' WHEN d.DIV_CODE LIKE 'DIV2%' THEN 'DVVNL' WHEN d.DIV_CODE LIKE 'DIV3%' THEN 'MVVNL' WHEN d.DIV_CODE LIKE 'DIV4%' THEN 'PuVVNL' WHEN d.DIV_CODE LIKE 'DIV5%' THEN 'KESCO' ELSE 'OTHER' END)"
         else:
             return f"COALESCE(TRIM(d.{f_name}), 'BLANK') AS {f_name}", f"COALESCE(TRIM(d.{f_name}), 'BLANK')"

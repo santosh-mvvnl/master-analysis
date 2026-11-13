@@ -1,0 +1,14 @@
+[server]
+enableStaticServing = true
+headless = false
+port = 8502
+
+[theme]
+primaryColor = "#0284c7"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f8fafc"
+textColor = "#0f172a"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false

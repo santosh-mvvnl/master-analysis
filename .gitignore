@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+
+# DuckDB / Local Cache / Parquet
+*.db
+*.duckdb
+*.duckdb.wal
+*.parquet
+/cache/
+/output/parquet/
+/output/cache/
+/temp/
+
+# Large data files
+*.csv.gz
+
+# Streamlit
+.streamlit/secrets.toml
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

@@ -14,6 +14,7 @@ import os
 import re
 import glob
 import time
+import html
 import duckdb
 import pandas as pd
 import numpy as np
@@ -97,7 +98,6 @@ def scan_master_files(base_dir=MASTER_DATA_DIR):
     for f in all_files:
         fname = os.path.basename(f)
         parent = os.path.basename(os.path.dirname(f)).upper()
-        # Extract DIV code from filename e.g. DVVNL_DIV211211_OCT_2026.csv.gz
         m = re.search(r'(DIV\d+)', fname, re.IGNORECASE)
         div_code = m.group(1).upper() if m else ""
         size_mb = os.path.getsize(f) / (1024 * 1024)
@@ -181,22 +181,17 @@ def build_pivot_sql(
             
     needs_admin_join = bool(all_requested_fields & admin_fields)
     
-    # Format file list for DuckDB read_csv_auto
-    # If list has many files, format as Python list literal
     escaped_files = [f"'{f}'" for f in file_list]
     files_str = f"[{', '.join(escaped_files)}]"
     
-    # Build SELECT and GROUP BY clauses
     select_items = []
     group_by_items = []
     
-    # Helper to qualify field names
     def qualify_field(f_name):
         f_upper = f_name.upper()
         if f_upper in {'ZONE_NAME', 'CIRCLE_NAME', 'DIVISION_NAME', 'DISTRICT'}:
             return f"COALESCE(m.{f_upper}, 'Unmapped') AS {f_upper}", f"COALESCE(m.{f_upper}, 'Unmapped')"
         elif f_upper == 'DISCOM':
-            # DISCOM derived cleanly from mapping or standard division code prefix
             return "COALESCE(m.DISCOM, CASE WHEN d.DIV_CODE LIKE 'DIV1%' THEN 'PVVNL' WHEN d.DIV_CODE LIKE 'DIV2%' THEN 'DVVNL' WHEN d.DIV_CODE LIKE 'DIV3%' THEN 'MVVNL' WHEN d.DIV_CODE LIKE 'DIV4%' THEN 'PuVVNL' WHEN d.DIV_CODE LIKE 'DIV5%' THEN 'KESCO' ELSE 'OTHER' END) AS DISCOM", "COALESCE(m.DISCOM, CASE WHEN d.DIV_CODE LIKE 'DIV1%' THEN 'PVVNL' WHEN d.DIV_CODE LIKE 'DIV2%' THEN 'DVVNL' WHEN d.DIV_CODE LIKE 'DIV3%' THEN 'MVVNL' WHEN d.DIV_CODE LIKE 'DIV4%' THEN 'PuVVNL' WHEN d.DIV_CODE LIKE 'DIV5%' THEN 'KESCO' ELSE 'OTHER' END)"
         else:
             return f"COALESCE(TRIM(d.{f_name}), 'BLANK') AS {f_name}", f"COALESCE(TRIM(d.{f_name}), 'BLANK')"
@@ -217,8 +212,7 @@ def build_pivot_sql(
     for idx, v in enumerate(value_fields):
         field = v['field']
         agg = v['agg'].upper()
-        label = v.get('label') or f"{field}_{agg}"
-        # Clean label for SQL alias
+        label = v.get('label') or f"{agg}_{field}"
         alias = re.sub(r'[^a-zA-Z0-9_]', '_', label)
         if not alias:
             alias = f"metric_{idx}"
@@ -243,12 +237,10 @@ def build_pivot_sql(
             
         select_items.append(f"{agg_expr} AS {alias}")
         
-    # Build FROM and JOIN clauses
     from_clause = f"FROM read_csv_auto({files_str}, all_varchar=true) d"
     if needs_admin_join:
         from_clause += "\nLEFT JOIN div_map m ON TRIM(d.DIV_CODE) = m.DIV_CODE"
         
-    # Build WHERE clause
     where_clauses = []
     if filters:
         for f in filters:
@@ -256,8 +248,7 @@ def build_pivot_sql(
             f_op = f['op'].upper()
             f_val = f['value']
             
-            # Field reference
-            if f_field.upper() in admin_fields:
+            if f_field.upper() in {'ZONE_NAME', 'CIRCLE_NAME', 'DIVISION_NAME', 'DISTRICT'}:
                 col_ref = f"COALESCE(m.{f_field.upper()}, '')"
             elif f_field.upper() == 'DISCOM':
                 col_ref = "COALESCE(m.DISCOM, '')"
@@ -299,12 +290,7 @@ def build_pivot_sql(
         
     select_str = ",\n    ".join(select_items)
     group_by_str = ",\n    ".join(group_by_items)
-    
-    # Ordering: primary metric descending or first row field ascending
-    order_by_str = f"ORDER BY 1 ASC"
-    if len(row_fields) > 1:
-        order_by_str = f"ORDER BY " + ", ".join(str(i+1) for i in range(len(row_fields)))
-        
+    order_by_str = f"ORDER BY " + ", ".join(str(i+1) for i in range(len(row_fields)))
     limit_str = f"\nLIMIT {limit}" if limit else ""
     
     sql = f"""
@@ -335,16 +321,16 @@ def reshape_to_pivot_matrix(
 ):
     """
     Transforms the aggregated query result into a complete Excel Pivot Table:
-    - If col_field is specified, creates a 2D cross-tabulation matrix with columns.
-    - Adds bold Row Grand Total and Column Grand Total.
-    - Handles multiple metrics cleanly.
+    - In 1D (col_field is None): Computes bottom Grand Total row with accurate aggregation.
+    - In 2D (col_field is present): Cross-tabulates columns, adds 'Grand Total' column on right,
+      and adds 'Grand Total' row at bottom, returning a clean tabular DataFrame ready for display.
     """
     if df.empty:
-        return df, None, None
+        return df, None, []
 
     metric_aliases = []
     for idx, v in enumerate(value_fields):
-        label = v.get('label') or f"{v['field']}_{v['agg']}"
+        label = v.get('label') or f"{v['agg']}_{v['field']}"
         alias = re.sub(r'[^a-zA-Z0-9_]', '_', label)
         if not alias:
             alias = f"metric_{idx}"
@@ -354,52 +340,57 @@ def reshape_to_pivot_matrix(
         # Flat / Tabular summary
         pivot_df = df.copy()
         
-        # Calculate Grand Total Row
-        if show_grand_total:
-            gt_row = {}
-            for idx, r in enumerate(row_fields):
-                gt_row[r] = "GRAND TOTAL" if idx == 0 else ""
+        gt_row = {}
+        for idx, r in enumerate(row_fields):
+            gt_row[r] = "GRAND TOTAL" if idx == 0 else ""
+            
+        for idx, v in enumerate(value_fields):
+            alias = metric_aliases[idx]
+            agg = v['agg'].upper()
+            if 'COUNT' in agg or 'SUM' in agg:
+                gt_row[alias] = df[alias].sum()
+            elif 'AVG' in agg:
+                gt_row[alias] = df[alias].mean()
+            elif 'MIN' in agg:
+                gt_row[alias] = df[alias].min()
+            elif 'MAX' in agg:
+                gt_row[alias] = df[alias].max()
+            else:
+                gt_row[alias] = df[alias].sum()
                 
-            for idx, v in enumerate(value_fields):
-                alias = metric_aliases[idx]
-                agg = v['agg'].upper()
-                if 'COUNT' in agg or 'SUM' in agg:
-                    gt_row[alias] = df[alias].sum()
-                elif 'AVG' in agg:
-                    gt_row[alias] = df[alias].mean()
-                elif 'MIN' in agg:
-                    gt_row[alias] = df[alias].min()
-                elif 'MAX' in agg:
-                    gt_row[alias] = df[alias].max()
-                else:
-                    gt_row[alias] = df[alias].sum()
-                    
-            gt_df = pd.DataFrame([gt_row])
-            return pivot_df, gt_df, metric_aliases
-        return pivot_df, None, metric_aliases
+        gt_df = pd.DataFrame([gt_row])
+        return pivot_df, gt_df, metric_aliases
 
     # 2D Cross-Tabulation Matrix
-    # Use pd.pivot_table
     try:
-        pivot_table = pd.pivot_table(
+        primary_metric = metric_aliases[0]
+        # Build 2D cross-tabulation table
+        p_table = pd.pivot_table(
             df,
             index=row_fields,
             columns=col_field,
-            values=metric_aliases,
+            values=primary_metric,
             aggfunc='sum',
             fill_value=0
         )
-    except Exception:
-        # Fallback if pivot table fails
+        # Compute row totals (rightmost column)
+        p_table['Grand Total'] = p_table.sum(axis=1)
+        
+        # Compute column totals (bottom row)
+        col_gt = p_table.sum(axis=0)
+        p_table.loc['GRAND TOTAL'] = col_gt
+        
+        # Flatten index into clean columns
+        res_df = p_table.reset_index()
+        # Ensure all columns are simple strings
+        res_df.columns = [str(c) for c in res_df.columns]
+        
+        # Identify numeric columns (everything except row_fields)
+        val_cols = [c for c in res_df.columns if c not in row_fields]
+        return res_df, None, val_cols
+    except Exception as e:
+        # Fallback to flat table
         return df, None, metric_aliases
-
-    # Compute Row Grand Total (across columns)
-    row_gt = pivot_table.sum(axis=1)
-    
-    # Compute Column Grand Total (across rows)
-    col_gt = pivot_table.sum(axis=0)
-
-    return pivot_table, col_gt, metric_aliases
 
 # ----------------- NATIVE EXCEL WORKBOOK EXPORT (.XLSX) -----------------
 def export_pivot_to_excel(
@@ -412,7 +403,7 @@ def export_pivot_to_excel(
     """
     Writes a professionally styled Microsoft Excel file (.xlsx) with:
     - Dark navy headers with bold white text
-    - Proper column widths
+    - Proper column widths auto-fitted
     - Formatted numbers (Indian numbering standard)
     - Highlighted Grand Total row
     """
@@ -420,7 +411,6 @@ def export_pivot_to_excel(
     ws = wb.active
     ws.title = "Pivot Summary"
 
-    # Styling definitions
     font_title = Font(name="Calibri", size=15, bold=True, color="0f172a")
     font_sub = Font(name="Calibri", size=10, italic=True, color="64748b")
     font_header = Font(name="Calibri", size=11, bold=True, color="ffffff")
@@ -439,19 +429,17 @@ def export_pivot_to_excel(
         left=Side(style='thin', color='cbd5e1'),
         right=Side(style='thin', color='cbd5e1')
     )
-    align_center = Alignment(horizontal="center", vertical="center")
+    align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
     align_left = Alignment(horizontal="left", vertical="center")
     align_right = Alignment(horizontal="right", vertical="center")
 
-    # Title Block
     ws.append([title])
     ws.cell(row=1, column=1).font = font_title
     ws.append([f"Generated on {time.strftime('%Y-%m-%d %H:%M:%S')} | Dataset: D:\\Master Data\\102026 | Pure Authentic Portal Data"])
     ws.cell(row=2, column=1).font = font_sub
-    ws.append([]) # Blank row
+    ws.append([])
 
-    # Headers
-    headers = list(pivot_df.columns)
+    headers = [str(c) for c in pivot_df.columns]
     ws.append(headers)
     header_row_idx = 4
     for col_idx in range(1, len(headers) + 1):
@@ -461,24 +449,27 @@ def export_pivot_to_excel(
         c.alignment = align_center
         c.border = border_thin
 
-    # Body Data
-    start_data_row = 5
     for _, row in pivot_df.iterrows():
         row_vals = []
+        is_gt_row = any("GRAND TOTAL" in str(row[c]).upper() for c in headers if c in row)
         for col in headers:
             row_vals.append(row[col])
         ws.append(row_vals)
         curr_row = ws.max_row
         for col_idx, val in enumerate(row_vals, 1):
             cell = ws.cell(row=curr_row, column=col_idx)
-            cell.border = border_thin
+            if is_gt_row:
+                cell.font = font_gt
+                cell.fill = fill_gt
+                cell.border = border_gt
+            else:
+                cell.border = border_thin
             if isinstance(val, (int, float, np.integer, np.floating)):
                 cell.alignment = align_right
                 cell.number_format = '#,##,##0' if isinstance(val, (int, np.integer)) else '#,##,##0.00'
             else:
                 cell.alignment = align_left
 
-    # Grand Total Row
     if gt_df is not None and not gt_df.empty:
         gt_vals = []
         for col in headers:
@@ -496,14 +487,11 @@ def export_pivot_to_excel(
             else:
                 cell.alignment = align_left
 
-    # Auto-adjust column widths
     for col in ws.columns:
         max_len = max(len(str(cell.value or '')) for cell in col)
         col_letter = get_column_letter(col[0].column)
-        ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
+        ws.column_dimensions[col_letter].width = max(max_len + 4, 15)
 
-    # Freeze panes below headers
     ws.freeze_panes = "A5"
-
     wb.save(output_path)
     return output_path

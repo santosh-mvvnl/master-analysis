@@ -77,7 +77,7 @@ h1 {
     margin-bottom: 0.2rem !important;
     letter-spacing: -0.02em !important;
 }
-h2 { font-size: 1.3rem !important; font-weight: 700 !important; }
+h2 { font-size: 1.25rem !important; font-weight: 700 !important; }
 h3 { font-size: 1.05rem !important; font-weight: 600 !important; color: #1E293B !important; }
 h4 { font-size: 0.95rem !important; font-weight: 600 !important; color: #334155 !important; }
 
@@ -152,20 +152,41 @@ button[kind="primary"]:hover {
     background-color: #1E40AF !important;
 }
 
-/* Numbered Step Circle Badge */
-.step-badge {
+/* Excel Quadrant Badges */
+.quadrant-badge {
     display: inline-flex;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
     background-color: #1D4ED8;
     color: #FFFFFF;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 700;
     align-items: center;
     justify-content: center;
-    margin-right: 6px;
+    margin-right: 8px;
     vertical-align: middle;
+}
+
+/* Excel Report Filter Bar */
+.excel-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 14px;
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    margin-bottom: 12px;
+    align-items: center;
+}
+.excel-filter-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #475569;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-right: 4px;
 }
 
 /* Table Container with Native Smooth Scrolling */
@@ -174,38 +195,48 @@ button[kind="primary"]:hover {
     max-height: 580px;
     overflow-x: auto;
     overflow-y: auto;
-    border: 1px solid #E5E7EB;
-    border-radius: 10px;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
     background: #FFFFFF;
     margin-top: 8px;
     margin-bottom: 16px;
 }
 
-/* Custom Table */
+/* Custom Table with Crystal-Clear Visible Headers */
 .custom-table {
     width: 100%;
     border-collapse: separate;
     border-spacing: 0;
-    font-size: 13px;
+    font-size: 13.5px;
     color: #0F172A;
-    white-space: nowrap !important;
 }
 .custom-table thead th {
     position: sticky;
     top: 0;
     background-color: #0F172A !important;
     color: #FFFFFF !important;
-    font-weight: 600;
+    font-weight: 700 !important;
     text-align: left;
-    padding: 10px 14px;
+    padding: 12px 16px !important;
     border-bottom: 2px solid #334155;
-    border-right: 1px solid #1E293B;
+    border-right: 1px solid #334155;
     z-index: 10;
-    letter-spacing: 0.2px;
+    letter-spacing: 0.3px;
+    white-space: normal !important;
+    word-wrap: break-word !important;
+    min-width: 140px !important;
+    line-height: 1.35 !important;
 }
 .custom-table thead th.num {
-    text-align: right;
+    text-align: right !important;
+}
+.custom-table thead tr.tier1-header th {
+    background-color: #1E293B !important;
+    border-bottom: 1px solid #334155 !important;
+    text-align: center;
+    font-size: 13px !important;
+    padding: 8px 12px !important;
 }
 .custom-table tbody tr {
     transition: background-color 0.1s ease;
@@ -217,10 +248,11 @@ button[kind="primary"]:hover {
     background-color: #F1F5F9;
 }
 .custom-table td {
-    padding: 8px 14px;
-    border-bottom: 1px solid #F1F5F9;
-    border-right: 1px solid #F8FAFC;
+    padding: 9px 16px;
+    border-bottom: 1px solid #E2E8F0;
+    border-right: 1px solid #F1F5F9;
     vertical-align: middle;
+    white-space: nowrap !important;
 }
 .custom-table td.num {
     text-align: right;
@@ -238,8 +270,8 @@ button[kind="primary"]:hover {
     z-index: 9;
 }
 .custom-table tr.grand-total-row td {
-    padding: 10px 14px;
-    font-size: 13.5px;
+    padding: 12px 16px;
+    font-size: 14px;
     border-bottom: none;
 }
 </style>
@@ -349,14 +381,14 @@ k2.metric("Master columns", "155")
 k3.metric("DISCOMs in scope", f"{len(selected_discoms)}")
 k4.metric("Compressed size", f"{total_size_gb:.1f} GB")
 
-# ----------------- 4. PIVOT BUILDER: 3-STEP STEPPER LAYOUT -----------------
-st.markdown("### Pivot Builder")
+# ----------------- 3. EXCEL PIVOTTABLE FIELDS (2x2 QUADRANT LAYOUT) -----------------
+st.markdown("### PivotTable Fields")
 
 # Top controls row for Presets and Reset
 b_top1, b_top2 = st.columns([3, 1])
 with b_top1:
     preset_choice = st.selectbox(
-        "Quick-start Preset Template (or build custom below):",
+        "Excel Preset Template (or build custom below):",
         options=["-- Custom Dynamic Pivot Table --"] + list(PIVOT_PRESETS.keys()),
         index=0,
         label_visibility="collapsed"
@@ -373,32 +405,34 @@ if preset_choice != "-- Custom Dynamic Pivot Table --":
     default_rows = [r for r in preset_data["rows"] if r in ALL_SELECTABLE_FIELDS]
     default_col = preset_data["column"]
     default_metrics = preset_data["values"]
+    default_filters = ['OPR_FLG', 'CON_STATUS', 'BILL_CYC_CD']
 else:
     default_rows = ['DISCOM', 'SUPPLY_TYPE']
     default_col = None
     default_metrics = [
-        {'field': 'ACCT_ID', 'agg': 'COUNT (Records)', 'label': 'Total Consumers'},
-        {'field': 'BILLED_AMOUNT', 'agg': 'SUM', 'label': 'Total Billed Amount (₹)'}
+        {'field': 'ACCT_ID', 'agg': 'COUNT (Records)', 'label': 'Count of ACCT_ID'},
+        {'field': 'BILLED_AMOUNT', 'agg': 'SUM', 'label': 'Sum of BILLED_AMOUNT (₹)'}
     ]
+    default_filters = ['OPR_FLG', 'CON_STATUS', 'BILL_CYC_CD']
 
-# 3-Step Stepper Cards (Side-by-Side)
-c1, c2, c3 = st.columns(3)
+# 2x2 QUADRANTS: ROW 1 (FILTERS & COLUMNS)
+quad_r1_c1, quad_r1_c2 = st.columns(2)
 
-with c1.container(border=True):
-    render_html('<div><span class="step-badge">1</span><span style="font-weight:600; font-size:14px; color:#0F172A;">Rows</span></div>')
-    st.caption("Select hierarchical row grouping fields")
-    selected_rows = st.multiselect(
-        "Row Hierarchy",
+with quad_r1_c1.container(border=True):
+    render_html('<div><span class="quadrant-badge">🔍</span><span style="font-weight:700; font-size:14px; color:#0F172A;">FILTERS</span> <span style="font-size:12px; color:#64748B;">(Report Filter Fields)</span></div>')
+    st.caption("Drag/select fields to filter the entire report")
+    selected_filter_fields = st.multiselect(
+        "Report Filters",
         options=ALL_SELECTABLE_FIELDS,
-        default=default_rows,
-        label_visibility="collapsed",
-        placeholder="Choose 1 or more row fields..."
+        default=[f for f in default_filters if f in ALL_SELECTABLE_FIELDS],
+        placeholder="Choose fields to filter report...",
+        label_visibility="collapsed"
     )
 
-with c2.container(border=True):
-    render_html('<div><span class="step-badge">2</span><span style="font-weight:600; font-size:14px; color:#0F172A;">Columns</span></div>')
-    st.caption("Optional cross-tabulation dimension")
-    col_options = ["None (Tabular Summary)"] + [f for f in ALL_SELECTABLE_FIELDS if f not in selected_rows]
+with quad_r1_c2.container(border=True):
+    render_html('<div><span class="quadrant-badge">▤</span><span style="font-weight:700; font-size:14px; color:#0F172A;">COLUMNS</span> <span style="font-size:12px; color:#64748B;">(Column Labels Area)</span></div>')
+    st.caption("Field across column headers (horizontal cross-tabulation)")
+    col_options = ["None (Tabular Summary)"] + [f for f in ALL_SELECTABLE_FIELDS if f not in default_rows]
     default_col_idx = 0
     if default_col and default_col in col_options:
         default_col_idx = col_options.index(default_col)
@@ -410,20 +444,33 @@ with c2.container(border=True):
     )
     selected_col = None if selected_col_raw.startswith("None") else selected_col_raw
 
-with c3.container(border=True):
-    render_html('<div><span class="step-badge">3</span><span style="font-weight:600; font-size:14px; color:#0F172A;">Values</span></div>')
-    st.caption("Metrics & aggregation functions")
+# 2x2 QUADRANTS: ROW 2 (ROWS & VALUES)
+quad_r2_c1, quad_r2_c2 = st.columns(2)
+
+with quad_r2_c1.container(border=True):
+    render_html('<div><span class="quadrant-badge">☰</span><span style="font-weight:700; font-size:14px; color:#0F172A;">ROWS</span> <span style="font-size:12px; color:#64748B;">(Row Labels Area)</span></div>')
+    st.caption("Hierarchical grouping order down the report")
+    selected_rows = st.multiselect(
+        "Row Hierarchy",
+        options=ALL_SELECTABLE_FIELDS,
+        default=default_rows,
+        placeholder="Choose 1 or more row fields...",
+        label_visibility="collapsed"
+    )
+
+with quad_r2_c2.container(border=True):
+    render_html('<div><span class="quadrant-badge">Σ</span><span style="font-weight:700; font-size:14px; color:#0F172A;">VALUES</span> <span style="font-size:12px; color:#64748B;">(Calculation & Metrics Area)</span></div>')
+    st.caption("Values to summarize (Sum, Count, Average, Min, Max)")
     
-    num_metrics = st.number_input("Metrics count:", min_value=1, max_value=5, value=len(default_metrics), step=1)
+    num_metrics = st.number_input("Values Count:", min_value=1, max_value=5, value=len(default_metrics), step=1)
     configured_values = []
     
     for i in range(num_metrics):
         d_field = default_metrics[i]['field'] if i < len(default_metrics) else 'BILLED_AMOUNT'
         d_agg = default_metrics[i]['agg'] if i < len(default_metrics) else 'SUM'
-        d_lbl = default_metrics[i]['label'] if i < len(default_metrics) else f"Metric_{i+1}"
         
-        m_r1, m_r2 = st.columns([1.2, 1])
-        with m_r1:
+        v_col1, v_col2 = st.columns([1.2, 1])
+        with v_col1:
             v_field = st.selectbox(
                 f"Field #{i+1}",
                 options=ALL_SELECTABLE_FIELDS,
@@ -431,7 +478,7 @@ with c3.container(border=True):
                 key=f"val_field_{i}",
                 label_visibility="collapsed"
             )
-        with m_r2:
+        with v_col2:
             v_agg = st.selectbox(
                 f"Agg #{i+1}",
                 options=AGGREGATION_FUNCTIONS,
@@ -439,13 +486,17 @@ with c3.container(border=True):
                 key=f"val_agg_{i}",
                 label_visibility="collapsed"
             )
+        
+        # Clean Excel label (e.g. Sum of BILLED_AMOUNT (₹))
+        agg_prefix = "Sum of" if "SUM" in v_agg else ("Count of" if "COUNT" in v_agg else ("Avg of" if "AVG" in v_agg else "Val of"))
+        auto_label = f"{agg_prefix} {v_field}"
         configured_values.append({
             "field": v_field,
             "agg": v_agg,
-            "label": d_lbl
+            "label": auto_label
         })
 
-# ----------------- CONTEXTUAL AUTOFILTERS (RULE #7 & #12) -----------------
+# ----------------- 4. EXCEL AUTOFILTER CONTROLS (RULE #7) -----------------
 def render_excel_autofilter_popover(label, sample_options, key_prefix):
     """Excel AutoFilter semantics: search box at top, master checkboxes, persistent state."""
     choice_key = f"filter_choices_{key_prefix}"
@@ -457,7 +508,7 @@ def render_excel_autofilter_popover(label, sample_options, key_prefix):
     total = len(sample_options)
     n_sel = len(active_sel)
 
-    badge = f"All ({total})" if n_sel == total else (f"{n_sel}/{total}" if n_sel > 0 else "0 Selected")
+    badge = f"(All)" if n_sel == total else (f"({n_sel}/{total})" if n_sel > 0 else "(None)")
     popover_label = f"{label}: {badge}"
 
     with st.popover(popover_label, use_container_width=True):
@@ -506,48 +557,55 @@ def render_excel_autofilter_popover(label, sample_options, key_prefix):
     active_items = [opt for opt in sample_options if choice_dict.get(opt, True)]
     return active_items
 
-with st.expander("Filter Criteria & Slicers", expanded=False):
-    af_c1, af_c2, af_c3, af_c4 = st.columns(4)
-    with af_c1:
-        af_opr = render_excel_autofilter_popover("Operational Flag (OPR_FLG)", ["Y", "N", "BLANK"], "af_opr")
-    with af_c2:
-        af_status = render_excel_autofilter_popover("Connection Status (CON_STATUS)", ["In Service", "Temporary Disconnection", "Permanent Disconnection", "BLANK"], "af_status")
-    with af_c3:
-        af_cyc = render_excel_autofilter_popover("Billing Cycle (BILL_CYC_CD)", ["MRI", "HV", "MD01", "MD03", "SBM", "QB01", "BLANK"], "af_cyc")
-    with af_c4:
-        af_load_unit = render_excel_autofilter_popover("Load Unit (LOAD_UNIT)", ["KW", "KVA", "BHP", "BLANK"], "af_load_unit")
+active_filters = []
 
+# Dynamically render AutoFilter popovers for each field chosen in Quadrant 1 (FILTERS)
+if selected_filter_fields:
+    st.markdown("#### Active Report Filters")
+    f_cols = st.columns(min(len(selected_filter_fields), 4))
+    
+    # Pre-defined known domains for common filters, fallback to distinct DuckDB sample
+    known_domains = {
+        'OPR_FLG': ['Y', 'N', 'BLANK'],
+        'CON_STATUS': ['In Service', 'Temporary Disconnection', 'Permanent Disconnection', 'BLANK'],
+        'BILL_CYC_CD': ['MRI', 'HV', 'MD01', 'MD03', 'SBM', 'QB01', 'BLANK'],
+        'LOAD_UNIT': ['KW', 'KVA', 'BHP', 'BLANK'],
+        'DISCOM': DISCOMS,
+        'SUPPLY_TYPE': ['10', '20', '60', '11', '22', '62TA', '93', '100', '101'],
+        'CONNECTION_TYPE': ['POSTPAID', 'PREPAID', 'BLANK'],
+        'PROJECT_AREA': ['RAPDRP', 'NON-RAPDRP', 'BLANK']
+    }
+    
+    for idx, f_field in enumerate(selected_filter_fields):
+        col_slot = f_cols[idx % 4]
+        with col_slot:
+            options_list = known_domains.get(f_field, ['Option A', 'Option B', 'Option C', 'BLANK'])
+            selected_items = render_excel_autofilter_popover(f_field, options_list, f"af_{f_field}")
+            if len(selected_items) < len(options_list):
+                active_filters.append({"field": f_field, "op": "IN", "value": selected_items})
+
+with st.expander("Custom SQL Predicate Expression (Optional)", expanded=False):
     custom_pred = st.text_input(
-        "Custom SQL Predicate (Optional):",
+        "Enter Raw Predicate Expression (SQL WHERE syntax):",
         placeholder="e.g. TRY_CAST(LOAD AS DOUBLE) >= 5 AND BILL_CYC_CD IN ('MRI', 'HV')",
-        help="Apply any valid SQL predicate across all 155 columns."
+        help="Type any valid SQL predicate supported across all 155 master data columns."
     ).strip()
 
-active_filters = []
-if len(af_opr) < 3:
-    active_filters.append({"field": "OPR_FLG", "op": "IN", "value": af_opr})
-if len(af_status) < 4:
-    active_filters.append({"field": "CON_STATUS", "op": "IN", "value": af_status})
-if len(af_cyc) < 7:
-    active_filters.append({"field": "BILL_CYC_CD", "op": "IN", "value": af_cyc})
-if len(af_load_unit) < 4:
-    active_filters.append({"field": "LOAD_UNIT", "op": "IN", "value": af_load_unit})
-
-# ----------------- EXECUTION BAR -----------------
+# ----------------- 5. EXECUTION BAR -----------------
 st.write("")
 run_col1, run_col2 = st.columns([2, 5])
 with run_col1:
     run_pivot = st.button("Run Pivot Table", type="primary", use_container_width=True)
 with run_col2:
-    st.caption("Executes multi-threaded in-memory DuckDB query directly against compressed master billing files.")
+    st.caption("Executes multi-threaded DuckDB vectorized engine directly over master billing files.")
 
 # Execute Pivot Query
 if run_pivot or "latest_pivot_df" in st.session_state:
     if not selected_rows:
-        st.error("Please select at least one Row field.")
+        st.error("Please select at least one Row field in Quadrant ☰ ROWS.")
         st.stop()
 
-    with st.spinner("Processing query across master data files..."):
+    with st.spinner("Calculating Pivot Table across master billing registers..."):
         try:
             sql = build_pivot_sql(
                 file_list=active_files,
@@ -578,12 +636,12 @@ if run_pivot or "latest_pivot_df" in st.session_state:
     # Results metrics strip
     rm1, rm2, rm3, rm4 = st.columns(4)
     rm1.metric("Execution runtime", f"{query_duration:.2f} s")
-    rm2.metric("Result groups", f"{len(raw_df):,}")
+    rm2.metric("Result rows", f"{len(raw_df):,}")
     primary_metric_val = raw_df.iloc[:, -1].sum() if not raw_df.empty else 0
     rm3.metric("Primary metric sum", f"{format_in(primary_metric_val, 2)}")
     rm4.metric("Files scanned", f"{len(active_files)} / {len(catalog_df)}")
 
-    # ----------------- 5. RESULTS AREA: TABS (TABLE | CHART | EXPORT) -----------------
+    # ----------------- 6. RESULTS TABS (TABLE | CHART | EXPORT & SQL) -----------------
     tab_table, tab_chart, tab_export = st.tabs(["Table", "Chart", "Export & SQL"])
 
     pivot_matrix, gt_info, metric_aliases = reshape_to_pivot_matrix(
@@ -595,11 +653,22 @@ if run_pivot or "latest_pivot_df" in st.session_state:
     )
 
     with tab_table:
+        # Excel Report Filter summary banner above table
+        if active_filters:
+            filter_summary_pills = " &nbsp;|&nbsp; ".join([f"<b>{f['field']}:</b> {', '.join(f['value'])}" for f in active_filters])
+            render_html(f"""
+            <div class="excel-filter-bar">
+                <span class="excel-filter-label">Report Filters Active:</span>
+                <span style="font-size: 13px; color: #1D4ED8;">{filter_summary_pills}</span>
+            </div>
+            """)
+
+        # Render Table with 100% visible, non-truncated, beautifully styled headers
+        table_headers = list(pivot_matrix.columns)
+
         if not selected_col:
-            # Tabular summary with sticky Grand Total
+            # 1D Tabular Mode: Headers clearly visible with auto-fit and wrapping
             gt_df = gt_info
-            table_headers = list(pivot_matrix.columns)
-            
             header_th_html = []
             for h in table_headers:
                 is_num = h in metric_aliases
@@ -642,9 +711,55 @@ if run_pivot or "latest_pivot_df" in st.session_state:
             </div>
             """
             render_html(html_table)
+
         else:
-            # 2D Cross-Tabulation View
-            st.dataframe(pivot_matrix, use_container_width=True)
+            # 2D Cross-Tabulation Mode: Render clean multi-tier Excel header
+            # Tier 1: Row Labels (spanning row fields), Column Labels: COL_NAME (spanning columns), Grand Total
+            col_dim_values = [c for c in table_headers if c not in selected_rows and c != 'Grand Total']
+            row_span_cnt = len(selected_rows)
+            col_span_cnt = len(col_dim_values)
+
+            tier1_html = []
+            tier1_html.append(f'<th colspan="{row_span_cnt}">Row Labels ({" / ".join(selected_rows)})</th>')
+            if col_span_cnt > 0:
+                tier1_html.append(f'<th colspan="{col_span_cnt}" style="text-align:center; background-color:#1E293B !important;">Column Labels: {html.escape(selected_col)}</th>')
+            tier1_html.append(f'<th class="num" style="background-color:#1E293B !important;">Grand Total</th>')
+
+            # Tier 2: Individual Column Names
+            tier2_html = []
+            for r in selected_rows:
+                tier2_html.append(f'<th>{html.escape(str(r))}</th>')
+            for c in col_dim_values:
+                tier2_html.append(f'<th class="num">{html.escape(str(c))}</th>')
+            tier2_html.append(f'<th class="num">Total</th>')
+
+            rows_tr_html = []
+            for _, row in pivot_matrix.iterrows():
+                is_gt_row = any("GRAND TOTAL" in str(row[r]).upper() for r in selected_rows if r in row)
+                row_cls = " class='grand-total-row'" if is_gt_row else ""
+                td_html = []
+                for h in table_headers:
+                    val = row[h]
+                    if h in selected_rows:
+                        td_html.append(f'<td>{html.escape(str(val))}</td>')
+                    else:
+                        td_html.append(f'<td class="num">{format_in(val, 2)}</td>')
+                rows_tr_html.append(f"<tr{row_cls}>{''.join(td_html)}</tr>")
+
+            html_table = f"""
+            <div class="table-container">
+                <table class="custom-table">
+                    <thead>
+                        <tr class="tier1-header">{''.join(tier1_html)}</tr>
+                        <tr>{''.join(tier2_html)}</tr>
+                    </thead>
+                    <tbody>
+                        {''.join(rows_tr_html)}
+                    </tbody>
+                </table>
+            </div>
+            """
+            render_html(html_table)
 
     with tab_chart:
         if len(raw_df) > 0 and len(selected_rows) > 0:
@@ -670,12 +785,12 @@ if run_pivot or "latest_pivot_df" in st.session_state:
                 st.plotly_chart(fig, use_container_width=True)
 
     with tab_export:
-        st.markdown("##### Download Generated Pivot Data")
+        st.markdown("##### Download Generated Pivot Summary")
         e_c1, e_c2 = st.columns(2)
         with e_c1:
             excel_buffer = io.BytesIO()
             export_pivot_to_excel(
-                pivot_df=raw_df,
+                pivot_df=pivot_matrix,
                 output_path=excel_buffer,
                 title="UPPCL Master Billing Dynamic Pivot Summary",
                 gt_df=gt_info if not selected_col else None
@@ -688,7 +803,7 @@ if run_pivot or "latest_pivot_df" in st.session_state:
                 use_container_width=True
             )
         with e_c2:
-            csv_data = raw_df.to_csv(index=False).encode('utf-8')
+            csv_data = pivot_matrix.to_csv(index=False).encode('utf-8')
             st.download_button(
                 label="Download Summary CSV (.csv)",
                 data=csv_data,

@@ -1,59 +1,84 @@
 r"""
-UPPCL Master Billing Dynamic Pivot Analytics Portal
-Source Data: D:\Master Data\102026 (615 Files, 155 Columns, Uttar Pradesh Utilities)
-Strict Zero Synthetic Data Policy (Rule #4) | Pure Authentic Portal Data
-Excel AutoFilter Semantics (Rule #7) | Indian Number Formatting (Rule #8)
-High-Performance DuckDB Multi-Threaded In-Memory Engine (Rule #12)
+UPPCL Master Billing Dynamic Pivot Analytics Portal.
+
+Complies with Universal Global Rules:
+  - Rule #4:  Pure authentic portal data (zero synthetic/placeholder values)
+  - Rule #6:  1:1 summary-to-detail count parity validation & drill-down export
+  - Rule #7:  Excel AutoFilter semantics (search unchecked, Add-to-filter, committed base)
+  - Rule #8:  Centralized Indian number formatting (`format_in`)
+  - Rule #9:  Config-driven paths/settings, dynamic schema discovery, parameterized SQL
+  - Rule #12: Cached server-side DuckDB independent-exclusion cascading filters
+  - Rule #13.9: Tiered export (native DuckDB COPY CSV/CSV.GZ, styled/streaming Excel)
+  - Rule #14: DuckDB as default analytical database engine
 """
 
-import os
-import io
-import re
-import time
-import html
-import streamlit as st
-import pandas as pd
-import numpy as np
-import plotly.express as px
+from __future__ import annotations
 
+import html
+import io
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+from config import CONFIG
+from duckdb_pivot_engine import (
+    build_detail_sql,
+    build_pivot_sql,
+    compute_files_signature,
+    configure_logging,
+    count_matching_rows,
+    execute_pivot_query,
+    export_pivot_to_excel,
+    export_query_to_csv_native,
+    export_query_to_excel_streaming,
+    format_in,
+    format_metric_value,
+    get_distinct_filter_values,
+    get_duckdb_connection,
+    inline_sql_params,
+    is_count_metric,
+    normalize_value_specs,
+    register_division_mapping,
+    reshape_to_pivot_matrix,
+    scan_master_files,
+    select_export_format,
+    validate_custom_predicate,
+    verify_count_parity,
+)
 from master_schema import (
-    MASTER_COLUMNS_155,
-    ADMIN_COLUMNS,
-    ALL_SELECTABLE_FIELDS,
-    COLUMN_TAXONOMY,
-    NUMERIC_COLUMNS,
     AGGREGATION_FUNCTIONS,
     PIVOT_PRESETS,
-    DISCOMS
+    build_selectable_fields,
+    build_taxonomy,
+    discover_master_columns,
+    make_value_label,
 )
-from duckdb_pivot_engine import (
-    scan_master_files,
-    get_duckdb_connection,
-    register_division_mapping,
-    build_pivot_sql,
-    execute_pivot_query,
-    reshape_to_pivot_matrix,
-    export_pivot_to_excel,
-    format_in,
-    format_currency_dual,
-    MASTER_DATA_DIR,
-    MAPPING_FILE_PATH
-)
+
+logger = configure_logging()
 
 # ----------------- PAGE CONFIGURATION -----------------
 st.set_page_config(
     page_title="UPPCL Billing Analytics",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# ----------------- PROFESSIONAL ENTERPRISE CSS -----------------
-def render_html(raw_html: str):
+
+def render_html(raw_html: str) -> None:
     """Renders raw HTML cleanly without markdown code-block interception."""
     cleaned = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
     st.html(cleaned)
 
-st.markdown("""
+
+st.markdown(
+    """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
@@ -62,36 +87,24 @@ html, body, [class*="css"], .stApp {
     color: #0F172A;
     background-color: #F6F8FB;
 }
-
 .block-container {
     padding-top: 1.2rem !important;
     padding-bottom: 2.5rem !important;
     max-width: 1400px !important;
 }
-
-/* Headers */
-h1 {
-    font-size: 1.6rem !important;
-    font-weight: 700 !important;
-    color: #0F172A !important;
-    margin-bottom: 0.2rem !important;
-    letter-spacing: -0.02em !important;
-}
+h1 { font-size: 1.6rem !important; font-weight: 700 !important; color: #0F172A !important; margin-bottom: 0.2rem !important; letter-spacing: -0.02em !important; }
 h2 { font-size: 1.25rem !important; font-weight: 700 !important; }
 h3 { font-size: 1.05rem !important; font-weight: 600 !important; color: #1E293B !important; }
 h4 { font-size: 0.95rem !important; font-weight: 600 !important; color: #334155 !important; }
 
-/* Cards & Containers */
 div[data-testid="stVerticalBlockBorderWrapper"] {
     background: #FFFFFF !important;
     border: 1px solid #E5E7EB !important;
     border-radius: 12px !important;
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
-    padding: 1rem !important;
-    margin-bottom: 0.8rem !important;
+    padding: 0.9rem 1rem !important;
+    margin-bottom: 0.75rem !important;
 }
-
-/* KPI Metric Cards */
 div[data-testid="stMetric"] {
     background: #FFFFFF !important;
     border: 1px solid #E5E7EB !important;
@@ -100,20 +113,18 @@ div[data-testid="stMetric"] {
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
 }
 div[data-testid="stMetric"] label {
-    font-size: 0.8rem !important;
+    font-size: 0.78rem !important;
     font-weight: 600 !important;
     color: #64748B !important;
     text-transform: uppercase !important;
     letter-spacing: 0.04em !important;
 }
 div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
-    font-size: 1.65rem !important;
+    font-size: 1.55rem !important;
     font-weight: 700 !important;
     color: #0F172A !important;
     font-variant-numeric: tabular-nums !important;
 }
-
-/* Chips / Multiselect Tags */
 span[data-baseweb="tag"] {
     background: #E0E7FF !important;
     color: #1D4ED8 !important;
@@ -123,36 +134,23 @@ span[data-baseweb="tag"] {
     padding: 2px 8px !important;
     border: 1px solid #C7D2FE !important;
 }
-
-/* Sidebar */
 section[data-testid="stSidebar"] {
     background: #FFFFFF !important;
     border-right: 1px solid #E5E7EB !important;
 }
-section[data-testid="stSidebar"] h2 {
-    font-size: 1.05rem !important;
-    font-weight: 700 !important;
-    color: #0F172A !important;
-}
-
-/* Buttons */
 .stButton > button {
     border-radius: 8px !important;
     font-weight: 600 !important;
     font-size: 0.9rem !important;
     padding: 0.45rem 1rem !important;
-    transition: all 0.15s ease-in-out !important;
 }
 button[kind="primary"] {
     background-color: #1D4ED8 !important;
     color: #FFFFFF !important;
     border: none !important;
 }
-button[kind="primary"]:hover {
-    background-color: #1E40AF !important;
-}
+button[kind="primary"]:hover { background-color: #1E40AF !important; }
 
-/* Excel Quadrant Badges */
 .quadrant-badge {
     display: inline-flex;
     width: 22px;
@@ -160,15 +158,15 @@ button[kind="primary"]:hover {
     border-radius: 6px;
     background-color: #1D4ED8;
     color: #FFFFFF;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 700;
     align-items: center;
     justify-content: center;
     margin-right: 8px;
     vertical-align: middle;
 }
+.quadrant-badge.amber { background-color: #F59E0B; color: #0F172A; }
 
-/* Excel Report Filter Bar */
 .excel-filter-bar {
     display: flex;
     flex-wrap: wrap;
@@ -177,7 +175,7 @@ button[kind="primary"]:hover {
     background: #F8FAFC;
     border: 1px solid #E2E8F0;
     border-radius: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
     align-items: center;
 }
 .excel-filter-label {
@@ -188,8 +186,26 @@ button[kind="primary"]:hover {
     letter-spacing: 0.5px;
     margin-right: 4px;
 }
-
-/* Table Container with Native Smooth Scrolling */
+.parity-badge-ok {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: #DCFCE7;
+    color: #166534;
+    border: 1px solid #86EFAC;
+}
+.parity-badge-warn {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: #FEE2E2;
+    color: #991B1B;
+    border: 1px solid #FCA5A5;
+}
 .table-container {
     width: 100%;
     max-height: 580px;
@@ -200,10 +216,8 @@ button[kind="primary"]:hover {
     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
     background: #FFFFFF;
     margin-top: 8px;
-    margin-bottom: 16px;
+    margin-bottom: 14px;
 }
-
-/* Custom Table with Crystal-Clear Visible Headers */
 .custom-table {
     width: 100%;
     border-collapse: separate;
@@ -222,31 +236,22 @@ button[kind="primary"]:hover {
     border-bottom: 2px solid #334155;
     border-right: 1px solid #334155;
     z-index: 10;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.2px;
     white-space: normal !important;
     word-wrap: break-word !important;
-    min-width: 140px !important;
+    min-width: 135px !important;
     line-height: 1.35 !important;
 }
-.custom-table thead th.num {
-    text-align: right !important;
-}
+.custom-table thead th.num { text-align: right !important; }
 .custom-table thead tr.tier1-header th {
     background-color: #1E293B !important;
     border-bottom: 1px solid #334155 !important;
     text-align: center;
-    font-size: 13px !important;
+    font-size: 12.5px !important;
     padding: 8px 12px !important;
 }
-.custom-table tbody tr {
-    transition: background-color 0.1s ease;
-}
-.custom-table tbody tr:nth-child(even) {
-    background-color: #F8FAFC;
-}
-.custom-table tbody tr:hover {
-    background-color: #F1F5F9;
-}
+.custom-table tbody tr:nth-child(even) { background-color: #F8FAFC; }
+.custom-table tbody tr:hover { background-color: #F1F5F9; }
 .custom-table td {
     padding: 9px 16px;
     border-bottom: 1px solid #E2E8F0;
@@ -270,548 +275,968 @@ button[kind="primary"]:hover {
     z-index: 9;
 }
 .custom-table tr.grand-total-row td {
-    padding: 12px 16px;
+    padding: 11px 16px;
     font-size: 14px;
     border-bottom: none;
 }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-# ----------------- CACHED FILE CATALOG & DUCKDB CON -----------------
+
+# ----------------- CACHED CATALOG, SCHEMA & DUCKDB CONNECTION -----------------
 @st.cache_data(show_spinner=False)
-def load_catalog():
-    r"""Scans and caches the 615 master billing files in D:\Master Data\102026."""
-    return scan_master_files(MASTER_DATA_DIR)
+def load_catalog(master_dir: str, glob_pattern: str) -> pd.DataFrame:
+    return scan_master_files(master_dir, glob_pattern)
 
-catalog_df = load_catalog()
+
+@st.cache_data(show_spinner=False)
+def load_source_schema(sample_file: str, sample_mtime: float) -> Tuple[List[str], bool]:
+    return discover_master_columns(sample_file)
+
+
+@st.cache_data(show_spinner=False, max_entries=128)
+def cached_distinct_values(
+    files_sig: str,
+    file_tuple: Tuple[str, ...],
+    target_field: str,
+    other_filters_json: str,
+    custom_predicate: str,
+) -> List[str]:
+    """Cached server-side DuckDB distinct lookup with independent exclusion (Rule #12)."""
+    other_filters = json.loads(other_filters_json) if other_filters_json else []
+    con_local = get_duckdb_connection(db_path=":memory:")
+    try:
+        register_division_mapping(con_local, CONFIG.mapping_file_path, config=CONFIG)
+        return get_distinct_filter_values(
+            con_local,
+            list(file_tuple),
+            target_field=target_field,
+            active_filters=other_filters,
+            custom_predicate=custom_predicate,
+            config=CONFIG,
+        )
+    finally:
+        con_local.close()
+
+
+catalog_df = load_catalog(CONFIG.master_data_dir, CONFIG.file_glob_pattern)
 
 if "duckdb_con" not in st.session_state:
-    con = get_duckdb_connection(threads=16, memory_limit="12GB")
-    register_division_mapping(con, MAPPING_FILE_PATH)
+    con = get_duckdb_connection(db_path=":memory:")
+    mapping_count = register_division_mapping(con, CONFIG.mapping_file_path, config=CONFIG)
     st.session_state["duckdb_con"] = con
+    st.session_state["mapping_count"] = mapping_count
 else:
     con = st.session_state["duckdb_con"]
+    mapping_count = st.session_state.get("mapping_count", 0)
+
+# Dynamic source schema discovery (Rule #9)
+if not catalog_df.empty:
+    sample_row = catalog_df.iloc[0]
+    source_cols, schema_discovered = load_source_schema(
+        str(sample_row["filepath"]),
+        float(sample_row["mtime"]),
+    )
+else:
+    source_cols, schema_discovered = discover_master_columns("", con=con)
+
+ALL_SELECTABLE_FIELDS = build_selectable_fields(source_cols)
+ACTIVE_TAXONOMY = build_taxonomy(ALL_SELECTABLE_FIELDS)
+
+
+# ----------------- RULE #7 EXCEL AUTOFILTER STATE HELPERS -----------------
+def _init_filter_choices(key_prefix: str, all_options: Sequence[str]) -> Dict[str, bool]:
+    state_key = f"af_choices_{key_prefix}"
+    existing = st.session_state.get(state_key, {})
+    merged = {opt: bool(existing.get(opt, True)) for opt in all_options}
+    st.session_state[state_key] = merged
+    return merged
+
+
+def _on_af_checkbox_toggle(
+    key_prefix: str,
+    opt: str,
+    is_searching: bool,
+    available_options: Sequence[str],
+    matching_options: Sequence[str],
+) -> None:
+    choice_dict = st.session_state[f"af_choices_{key_prefix}"]
+    val = bool(st.session_state.get(f"{key_prefix}_chk_{opt}", False))
+    add_to_curr = bool(st.session_state.get(f"{key_prefix}_chk_add_to_filter", False))
+    committed = st.session_state.get(f"{key_prefix}_committed_base", set())
+
+    if is_searching:
+        selected_in_search = {
+            o for o in matching_options
+            if (bool(st.session_state.get(f"{key_prefix}_chk_{o}", False)) if o != opt else val)
+        }
+        if not add_to_curr:
+            for o in available_options:
+                choice_dict[o] = o in selected_in_search
+        else:
+            for o in available_options:
+                choice_dict[o] = (o in committed) or (o in selected_in_search)
+        st.session_state[f"{key_prefix}_chk_all_results"] = (
+            len(selected_in_search) == len(matching_options) and len(matching_options) > 0
+        )
+    else:
+        choice_dict[opt] = val
+
+
+def _on_af_toggle_select_all(key_prefix: str, available_options: Sequence[str]) -> None:
+    new_val = bool(st.session_state.get(f"{key_prefix}_chk_select_all", True))
+    choice_dict = st.session_state[f"af_choices_{key_prefix}"]
+    for opt in available_options:
+        choice_dict[opt] = new_val
+        st.session_state[f"{key_prefix}_chk_{opt}"] = new_val
+
+
+def _on_af_toggle_search_results(
+    key_prefix: str,
+    matching_options: Sequence[str],
+    available_options: Sequence[str],
+) -> None:
+    new_val = bool(st.session_state.get(f"{key_prefix}_chk_all_results", False))
+    add_to_curr = bool(st.session_state.get(f"{key_prefix}_chk_add_to_filter", False))
+    choice_dict = st.session_state[f"af_choices_{key_prefix}"]
+    committed = st.session_state.get(f"{key_prefix}_committed_base", set())
+    for opt in matching_options:
+        st.session_state[f"{key_prefix}_chk_{opt}"] = new_val
+    if new_val:
+        for opt in available_options:
+            choice_dict[opt] = (opt in committed or opt in matching_options) if add_to_curr else (opt in matching_options)
+    else:
+        for opt in available_options:
+            choice_dict[opt] = (opt in committed and opt not in matching_options) if add_to_curr else False
+
+
+def _on_af_toggle_add_to_filter(
+    key_prefix: str,
+    matching_options: Sequence[str],
+    available_options: Sequence[str],
+) -> None:
+    add_to_curr = bool(st.session_state.get(f"{key_prefix}_chk_add_to_filter", False))
+    choice_dict = st.session_state[f"af_choices_{key_prefix}"]
+    committed = st.session_state.get(f"{key_prefix}_committed_base", set())
+    chk_all = bool(st.session_state.get(f"{key_prefix}_chk_all_results", False))
+    selected_in_search = set(matching_options) if chk_all else {
+        opt for opt in matching_options if st.session_state.get(f"{key_prefix}_chk_{opt}", False)
+    }
+    for opt in available_options:
+        choice_dict[opt] = (opt in committed or opt in selected_in_search) if add_to_curr else (opt in selected_in_search)
+
+
+def render_excel_autofilter_popover(
+    label: str,
+    available_options: Sequence[str],
+    key_prefix: str,
+) -> List[str]:
+    """
+    Renders an Excel AutoFilter popover strictly complying with Rule #7:
+      - Permanent top search box
+      - Search results start UNCHECKED when a query is entered/changed
+      - (Select All Search Results) + Add current selection to filter
+      - Persistent committed base snapshot for incremental multi-search merge
+      - Pure master checkboxes (no push buttons inside popover)
+    """
+    choice_dict = _init_filter_choices(key_prefix, available_options)
+    base_key = f"{key_prefix}_committed_base"
+    if base_key not in st.session_state:
+        st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
+
+    current_search = st.session_state.get(f"{key_prefix}_search_box", "").strip()
+    last_search_key = f"{key_prefix}_last_search"
+    last_search = st.session_state.get(last_search_key, "")
+
+    if current_search and current_search != last_search:
+        st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
+        matching_now = [opt for opt in available_options if current_search.lower() in str(opt).lower()]
+        for opt in matching_now:
+            st.session_state[f"{key_prefix}_chk_{opt}"] = False
+        st.session_state[f"{key_prefix}_chk_all_results"] = False
+        st.session_state[f"{key_prefix}_chk_add_to_filter"] = False
+        st.session_state[last_search_key] = current_search
+    elif not current_search and last_search:
+        st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
+        st.session_state[last_search_key] = ""
+
+    active_selected = [opt for opt in available_options if choice_dict.get(opt, True)]
+    total = len(available_options)
+    n_sel = len(active_selected)
+
+    if total == 0:
+        badge = "(0 Available)"
+    elif n_sel == total:
+        badge = f"(All: {format_in(total)})"
+    elif n_sel == 0:
+        badge = "(None Selected)"
+    elif n_sel == 1:
+        single = str(active_selected[0])
+        badge = single if len(single) <= 18 else single[:15] + "..."
+    else:
+        badge = f"({format_in(n_sel)}/{format_in(total)})"
+
+    with st.popover(f"{label}: {badge}", use_container_width=True):
+        st.markdown(f"**{label}**")
+        if total > 0:
+            search_query = st.text_input(
+                "Search",
+                key=f"{key_prefix}_search_box",
+                placeholder="Search values...",
+                label_visibility="collapsed",
+            ).strip()
+
+            matching_options = (
+                [opt for opt in available_options if search_query.lower() in str(opt).lower()]
+                if search_query
+                else list(available_options)
+            )
+
+            if search_query:
+                st.session_state.setdefault(f"{key_prefix}_chk_all_results", False)
+                st.checkbox(
+                    f"(Select All Search Results) ({format_in(len(matching_options))})",
+                    key=f"{key_prefix}_chk_all_results",
+                    on_change=_on_af_toggle_search_results,
+                    args=(key_prefix, matching_options, available_options),
+                )
+                st.session_state.setdefault(f"{key_prefix}_chk_add_to_filter", False)
+                st.checkbox(
+                    "Add current selection to filter",
+                    key=f"{key_prefix}_chk_add_to_filter",
+                    on_change=_on_af_toggle_add_to_filter,
+                    args=(key_prefix, matching_options, available_options),
+                )
+            else:
+                st.session_state[f"{key_prefix}_chk_select_all"] = (n_sel == total)
+                st.checkbox(
+                    f"(Select All) ({format_in(total)})",
+                    key=f"{key_prefix}_chk_select_all",
+                    on_change=_on_af_toggle_select_all,
+                    args=(key_prefix, available_options),
+                )
+
+            st.markdown("<hr style='margin:4px 0 8px 0; border:none; border-top:1px solid #E5E7EB;'/>", unsafe_allow_html=True)
+            container_h = 220 if len(matching_options) > 6 else min(200, max(76, len(matching_options) * 34))
+            with st.container(height=container_h):
+                if search_query:
+                    if not matching_options:
+                        st.caption(f"No matching values for '{search_query}'.")
+                    for opt in matching_options:
+                        wk = f"{key_prefix}_chk_{opt}"
+                        st.session_state.setdefault(wk, False)
+                        st.checkbox(
+                            str(opt),
+                            key=wk,
+                            on_change=_on_af_checkbox_toggle,
+                            args=(key_prefix, opt, True, available_options, matching_options),
+                        )
+                else:
+                    for opt in available_options:
+                        wk = f"{key_prefix}_chk_{opt}"
+                        st.session_state[wk] = bool(choice_dict.get(opt, True))
+                        st.checkbox(
+                            str(opt),
+                            key=wk,
+                            on_change=_on_af_checkbox_toggle,
+                            args=(key_prefix, opt, False, available_options, available_options),
+                        )
+        else:
+            st.caption("No authentic values available in current scope.")
+
+    return active_selected
+
+
+def reset_all_filters_only(filter_fields: Sequence[str]) -> None:
+    """Resets only filter states while keeping pivot field selections intact (Rule #7)."""
+    prefixes = [f"af_{f}" for f in filter_fields]
+    for key in list(st.session_state.keys()):
+        if any(key.startswith(p + "_") or key == f"af_choices_{p}" for p in prefixes):
+            del st.session_state[key]
+    st.session_state.pop("custom_predicate_input", None)
+
 
 # ----------------- 1. COMPACT HEADER BAR -----------------
 h_col1, h_col2 = st.columns([3, 1])
 
 with h_col1:
-    render_html("""
-    <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 4px;">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <path d="M13 2L3 14H12L11 22L21 10H12L13 2Z" stroke="#1D4ED8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="#E0E7FF"/>
-        </svg>
-        <span style="font-size: 1.55rem; font-weight: 700; color: #0F172A; letter-spacing: -0.02em;">UPPCL Billing Analytics</span>
-    </div>
-    """)
+    render_html(
+        """
+        <div style="display:flex; align-items:center; gap:10px; margin-bottom:4px;">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path d="M13 2L3 14H12L11 22L21 10H12L13 2Z" stroke="#1D4ED8" stroke-width="2.2"
+                      stroke-linecap="round" stroke-linejoin="round" fill="#E0E7FF"/>
+            </svg>
+            <span style="font-size:1.55rem; font-weight:700; color:#0F172A; letter-spacing:-0.02em;">
+                UPPCL Billing Analytics
+            </span>
+        </div>
+        """
+    )
 
 with h_col2:
-    st.markdown("""
-    <div style="display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 4px;">
-        <span style="background: #EFF6FF; color: #1D4ED8; font-weight: 600; font-size: 12px; padding: 4px 12px; border-radius: 9999px; border: 1px solid #BFDBFE;">
-            October 2026
-        </span>
-    </div>
-    """, unsafe_allow_html=True)
-    with st.popover("ℹ️ Dataset info", use_container_width=True):
-        st.markdown("**Dataset Details**")
-        st.caption(f"• **Directory:** `{MASTER_DATA_DIR}`")
-        st.caption("• **Total Master Files:** 615 division archives (.csv.gz)")
-        st.caption("• **Columns Available:** All 155 master register columns")
-        st.caption("• **Division Mapping:** Authoritative UPPCL Excel Hierarchy")
-        st.caption("• **Engine:** DuckDB In-Memory (16 Parallel Threads)")
-        st.caption("• **Data Policy:** Pure authentic portal data (Zero synthetic)")
+    render_html(
+        f"""
+        <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; margin-top:4px;">
+            <span style="background:#EFF6FF; color:#1D4ED8; font-weight:600; font-size:12px;
+                         padding:4px 12px; border-radius:9999px; border:1px solid #BFDBFE;">
+                {html.escape(CONFIG.billing_period_label)}
+            </span>
+        </div>
+        """
+    )
+    with st.popover("Dataset info", use_container_width=True):
+        st.markdown("**Dataset & Engine Details**")
+        st.caption(f"Source directory: `{CONFIG.master_data_dir}`")
+        st.caption(f"Total files found: {format_in(len(catalog_df))}")
+        st.caption(
+            f"Source columns: {format_in(len(source_cols))} "
+            f"({'auto-discovered' if schema_discovered else 'reference fallback'})"
+        )
+        st.caption(f"Mapped divisions: {format_in(mapping_count)}")
+        st.caption(f"DuckDB threads: {CONFIG.duckdb_threads} | Memory limit: {CONFIG.duckdb_memory_limit}")
+        st.caption("Policy: Pure authentic portal data (Zero synthetic values)")
 
-# ----------------- SIDEBAR: SCOPE ONLY -----------------
+if catalog_df.empty:
+    st.error(
+        f"No master billing files matching `{CONFIG.file_glob_pattern}` were found in "
+        f"`{CONFIG.master_data_dir}`. Set `MASTER_DATA_DIR` environment variable or check the folder."
+    )
+    st.stop()
+
+
+# ----------------- SIDEBAR: SCOPE & PRUNING ONLY -----------------
 with st.sidebar:
     st.markdown("### Scope & Filters")
-    
-    # 1. DISCOM Filter
+
     all_discoms = sorted(catalog_df["discom"].unique().tolist())
     selected_discoms = st.multiselect(
         "DISCOMs in Scope:",
         options=all_discoms,
         default=all_discoms,
-        help="Select one, several, or all 5 distribution utilities."
+        help="Select one, several, or all distribution utilities.",
     )
     if not selected_discoms:
         selected_discoms = all_discoms
 
     filtered_catalog = catalog_df[catalog_df["discom"].isin(selected_discoms)]
 
-    # 2. Division Code Filter
-    all_divs = sorted(filtered_catalog["div_code"].unique().tolist())
+    all_divs = sorted(d for d in filtered_catalog["div_code"].unique().tolist() if d != CONFIG.missing_value_label)
     selected_divs = st.multiselect(
         "Divisions (Optional Filter):",
         options=all_divs,
         default=[],
         placeholder="All divisions in scope...",
-        help="Select specific divisions for instant sub-second turnaround."
+        help="Select specific divisions for sub-second interactive turnaround.",
     )
     if selected_divs:
         filtered_catalog = filtered_catalog[filtered_catalog["div_code"].isin(selected_divs)]
 
     target_files = filtered_catalog["filepath"].tolist()
-    total_size_gb = filtered_catalog["size_mb"].sum() / 1024.0
+    total_size_gb = float(filtered_catalog["size_mb"].sum()) / 1024.0
 
     st.markdown("---")
     st.markdown("### Processing Mode")
+    preview_label = f"Fast Preview (First {CONFIG.preview_file_count} Files)"
     exec_mode = st.radio(
         "Execution Sample:",
-        options=["Full Master Data (All Files)", "Fast Preview (First 5 Files)"],
+        options=["Full Master Data (All Files)", preview_label],
         index=0,
         label_visibility="collapsed",
-        help="Use Fast Preview for instantaneous sub-second experimentation."
+        help="Use Fast Preview for instant pivot layout experimentation before running full scope.",
     )
-    if "Fast Preview" in exec_mode:
-        active_files = target_files[:min(5, len(target_files))]
-    else:
-        active_files = target_files
+    active_files = (
+        target_files[: min(CONFIG.preview_file_count, len(target_files))]
+        if exec_mode == preview_label
+        else target_files
+    )
+
+    files_sig = compute_files_signature(
+        [
+            (str(r.filepath), float(r.size_mb), float(r.mtime))
+            for r in filtered_catalog[filtered_catalog["filepath"].isin(active_files)].itertuples(index=False)
+        ]
+    )
 
     st.markdown("---")
-    with st.expander("Column Taxonomy (155 Fields)", expanded=False):
-        for cat_name, cat_cols in COLUMN_TAXONOMY.items():
-            st.markdown(f"**{cat_name}** ({len(cat_cols)}):")
+    with st.expander(f"Column Taxonomy ({format_in(len(ALL_SELECTABLE_FIELDS))} Fields)", expanded=False):
+        for cat_name, cat_cols in ACTIVE_TAXONOMY.items():
+            st.markdown(f"**{cat_name}** ({format_in(len(cat_cols))}):")
             st.caption(", ".join(cat_cols))
 
-# ----------------- 2. KPI STRIP UNDER THE HEADER -----------------
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Division files", f"{len(target_files):,}")
-k2.metric("Master columns", "155")
-k3.metric("DISCOMs in scope", f"{len(selected_discoms)}")
-k4.metric("Compressed size", f"{total_size_gb:.1f} GB")
 
-# ----------------- 3. EXCEL PIVOTTABLE FIELDS (2x2 QUADRANT LAYOUT) -----------------
+# ----------------- 2. KPI STRIP (RULE #8 INDIAN NUMBERING) -----------------
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Division files", format_in(len(target_files)))
+k2.metric("Source columns", format_in(len(source_cols)))
+k3.metric("DISCOMs in scope", format_in(len(selected_discoms)))
+k4.metric("Compressed size", f"{format_in(total_size_gb, 2)} GB")
+
+
+# ----------------- 3. EXCEL 2x2 PIVOTTABLE FIELDS -----------------
 st.markdown("### PivotTable Fields")
 
-# Top controls row for Presets and Reset
-b_top1, b_top2 = st.columns([3, 1])
+b_top1, b_top2, b_top3 = st.columns([2.6, 0.9, 0.9])
 with b_top1:
     preset_choice = st.selectbox(
-        "Excel Preset Template (or build custom below):",
+        "Excel Preset Template",
         options=["-- Custom Dynamic Pivot Table --"] + list(PIVOT_PRESETS.keys()),
         index=0,
-        label_visibility="collapsed"
+        label_visibility="collapsed",
     )
 with b_top2:
-    if st.button("Reset Configuration", use_container_width=True):
+    if st.button("Reset All Filters", use_container_width=True):
+        reset_all_filters_only(st.session_state.get("active_filter_fields", []))
+        st.rerun()
+with b_top3:
+    if st.button("Reset Layout", use_container_width=True):
         st.session_state.clear()
         st.rerun()
 
-# Apply preset defaults
 if preset_choice != "-- Custom Dynamic Pivot Table --":
     preset_data = PIVOT_PRESETS[preset_choice]
-    st.caption(f"Template: *{preset_data['description']}*")
+    st.caption(f"Template: {preset_data['description']}")
     default_rows = [r for r in preset_data["rows"] if r in ALL_SELECTABLE_FIELDS]
-    default_col = preset_data["column"]
-    default_metrics = preset_data["values"]
-    default_filters = ['OPR_FLG', 'CON_STATUS', 'BILL_CYC_CD']
+    default_col = preset_data["column"] if preset_data["column"] in ALL_SELECTABLE_FIELDS else None
+    default_metrics = [m for m in preset_data["values"] if m["field"] in ALL_SELECTABLE_FIELDS]
 else:
-    default_rows = ['DISCOM', 'SUPPLY_TYPE']
+    default_rows = [r for r in ["DISCOM", "SUPPLY_TYPE"] if r in ALL_SELECTABLE_FIELDS]
     default_col = None
     default_metrics = [
-        {'field': 'ACCT_ID', 'agg': 'COUNT (Records)', 'label': 'Count of ACCT_ID'},
-        {'field': 'BILLED_AMOUNT', 'agg': 'SUM', 'label': 'Sum of BILLED_AMOUNT (₹)'}
+        {"field": "ACCT_ID", "agg": "COUNT (Records)"},
+        {"field": "BILLED_AMOUNT", "agg": "SUM"},
     ]
-    default_filters = ['OPR_FLG', 'CON_STATUS', 'BILL_CYC_CD']
 
-# 2x2 QUADRANTS: ROW 1 (FILTERS & COLUMNS)
+default_filters = [f for f in ["OPR_FLG", "CON_STATUS", "BILL_CYC_CD"] if f in ALL_SELECTABLE_FIELDS]
+
+# Quadrant Row 1: FILTERS & COLUMNS
 quad_r1_c1, quad_r1_c2 = st.columns(2)
 
 with quad_r1_c1.container(border=True):
-    render_html('<div><span class="quadrant-badge">🔍</span><span style="font-weight:700; font-size:14px; color:#0F172A;">FILTERS</span> <span style="font-size:12px; color:#64748B;">(Report Filter Fields)</span></div>')
-    st.caption("Drag/select fields to filter the entire report")
+    render_html('<div><span class="quadrant-badge">F</span><span style="font-weight:700;font-size:14px;">FILTERS</span> <span style="font-size:12px;color:#64748B;">(Report Filter Area)</span></div>')
+    st.caption("Select fields to load authentic distinct AutoFilter dropdowns from DuckDB")
     selected_filter_fields = st.multiselect(
         "Report Filters",
         options=ALL_SELECTABLE_FIELDS,
-        default=[f for f in default_filters if f in ALL_SELECTABLE_FIELDS],
+        default=default_filters,
         placeholder="Choose fields to filter report...",
-        label_visibility="collapsed"
+        label_visibility="collapsed",
     )
+    st.session_state["active_filter_fields"] = list(selected_filter_fields)
 
-with quad_r1_c2.container(border=True):
-    render_html('<div><span class="quadrant-badge">▤</span><span style="font-weight:700; font-size:14px; color:#0F172A;">COLUMNS</span> <span style="font-size:12px; color:#64748B;">(Column Labels Area)</span></div>')
-    st.caption("Field across column headers (horizontal cross-tabulation)")
-    col_options = ["None (Tabular Summary)"] + [f for f in ALL_SELECTABLE_FIELDS if f not in default_rows]
-    default_col_idx = 0
-    if default_col and default_col in col_options:
-        default_col_idx = col_options.index(default_col)
-    selected_col_raw = st.selectbox(
-        "Column Field",
-        options=col_options,
-        index=default_col_idx,
-        label_visibility="collapsed"
-    )
-    selected_col = None if selected_col_raw.startswith("None") else selected_col_raw
-
-# 2x2 QUADRANTS: ROW 2 (ROWS & VALUES)
+# Row selection computed before Columns dropdown so active rows are excluded (bug fix)
 quad_r2_c1, quad_r2_c2 = st.columns(2)
 
 with quad_r2_c1.container(border=True):
-    render_html('<div><span class="quadrant-badge">☰</span><span style="font-weight:700; font-size:14px; color:#0F172A;">ROWS</span> <span style="font-size:12px; color:#64748B;">(Row Labels Area)</span></div>')
+    render_html('<div><span class="quadrant-badge">R</span><span style="font-weight:700;font-size:14px;">ROWS</span> <span style="font-size:12px;color:#64748B;">(Row Labels Area)</span></div>')
     st.caption("Hierarchical grouping order down the report")
     selected_rows = st.multiselect(
         "Row Hierarchy",
         options=ALL_SELECTABLE_FIELDS,
         default=default_rows,
         placeholder="Choose 1 or more row fields...",
-        label_visibility="collapsed"
+        label_visibility="collapsed",
     )
 
+with quad_r1_c2.container(border=True):
+    render_html('<div><span class="quadrant-badge amber">C</span><span style="font-weight:700;font-size:14px;">COLUMNS</span> <span style="font-size:12px;color:#64748B;">(Column Labels Area)</span></div>')
+    st.caption("Optional field across column headers (2D cross-tabulation)")
+    col_options = ["None (Tabular Summary)"] + [f for f in ALL_SELECTABLE_FIELDS if f not in selected_rows]
+    default_col_idx = col_options.index(default_col) if (default_col and default_col in col_options) else 0
+    selected_col_raw = st.selectbox(
+        "Column Field",
+        options=col_options,
+        index=default_col_idx,
+        label_visibility="collapsed",
+    )
+    selected_col = None if selected_col_raw.startswith("None") else selected_col_raw
+
 with quad_r2_c2.container(border=True):
-    render_html('<div><span class="quadrant-badge">Σ</span><span style="font-weight:700; font-size:14px; color:#0F172A;">VALUES</span> <span style="font-size:12px; color:#64748B;">(Calculation & Metrics Area)</span></div>')
-    st.caption("Values to summarize (Sum, Count, Average, Min, Max)")
-    
-    num_metrics = st.number_input("Values Count:", min_value=1, max_value=5, value=len(default_metrics), step=1)
-    configured_values = []
-    
+    render_html('<div><span class="quadrant-badge amber">&Sigma;</span><span style="font-weight:700;font-size:14px;">VALUES</span> <span style="font-size:12px;color:#64748B;">(Calculation & Metrics Area)</span></div>')
+    st.caption("Metrics to summarize (Sum, Count, Distinct Count, Avg, Min, Max)")
+    num_metrics = int(
+        st.number_input("Values Count:", min_value=1, max_value=5, value=max(1, len(default_metrics)), step=1)
+    )
+    raw_value_configs: List[Dict[str, str]] = []
     for i in range(num_metrics):
-        d_field = default_metrics[i]['field'] if i < len(default_metrics) else 'BILLED_AMOUNT'
-        d_agg = default_metrics[i]['agg'] if i < len(default_metrics) else 'SUM'
-        
+        d_field = default_metrics[i]["field"] if i < len(default_metrics) else "BILLED_AMOUNT"
+        d_agg = default_metrics[i]["agg"] if i < len(default_metrics) else "SUM"
+        if d_field not in ALL_SELECTABLE_FIELDS:
+            d_field = ALL_SELECTABLE_FIELDS[0]
         v_col1, v_col2 = st.columns([1.2, 1])
         with v_col1:
             v_field = st.selectbox(
-                f"Field #{i+1}",
+                f"Field #{i + 1}",
                 options=ALL_SELECTABLE_FIELDS,
-                index=ALL_SELECTABLE_FIELDS.index(d_field) if d_field in ALL_SELECTABLE_FIELDS else 0,
+                index=ALL_SELECTABLE_FIELDS.index(d_field),
                 key=f"val_field_{i}",
-                label_visibility="collapsed"
+                label_visibility="collapsed",
             )
         with v_col2:
             v_agg = st.selectbox(
-                f"Agg #{i+1}",
+                f"Agg #{i + 1}",
                 options=AGGREGATION_FUNCTIONS,
                 index=AGGREGATION_FUNCTIONS.index(d_agg) if d_agg in AGGREGATION_FUNCTIONS else 0,
                 key=f"val_agg_{i}",
-                label_visibility="collapsed"
+                label_visibility="collapsed",
             )
-        
-        # Clean Excel label (e.g. Sum of BILLED_AMOUNT (₹))
-        agg_prefix = "Sum of" if "SUM" in v_agg else ("Count of" if "COUNT" in v_agg else ("Avg of" if "AVG" in v_agg else "Val of"))
-        auto_label = f"{agg_prefix} {v_field}"
-        configured_values.append({
-            "field": v_field,
-            "agg": v_agg,
-            "label": auto_label
-        })
+        raw_value_configs.append(
+            {"field": v_field, "agg": v_agg, "label": make_value_label(v_field, v_agg)}
+        )
 
-# ----------------- 4. EXCEL AUTOFILTER CONTROLS (RULE #7) -----------------
-def render_excel_autofilter_popover(label, sample_options, key_prefix):
-    """Excel AutoFilter semantics: search box at top, master checkboxes, persistent state."""
-    choice_key = f"filter_choices_{key_prefix}"
-    if choice_key not in st.session_state:
-        st.session_state[choice_key] = {opt: True for opt in sample_options}
-    
-    choice_dict = st.session_state[choice_key]
-    active_sel = [opt for opt in sample_options if choice_dict.get(opt, True)]
-    total = len(sample_options)
-    n_sel = len(active_sel)
+configured_values = normalize_value_specs(raw_value_configs)
 
-    badge = f"(All)" if n_sel == total else (f"({n_sel}/{total})" if n_sel > 0 else "(None)")
-    popover_label = f"{label}: {badge}"
 
-    with st.popover(popover_label, use_container_width=True):
-        st.markdown(f"**{label}**")
-        if total > 0:
-            search_query = st.text_input(
-                "Search",
-                key=f"{key_prefix}_search_input",
-                placeholder="Search...",
-                label_visibility="collapsed"
-            ).strip()
-
-            matching_options = [opt for opt in sample_options if search_query.lower() in str(opt).lower()] if search_query else sample_options
-
-            if search_query:
-                chk_all = st.checkbox(
-                    f"(Select All Search Results) ({len(matching_options)})",
-                    key=f"{key_prefix}_chk_all_search",
-                    value=False
-                )
-                if chk_all:
-                    for opt in matching_options:
-                        choice_dict[opt] = True
-            else:
-                chk_all_items = st.checkbox(
-                    f"(Select All) ({total})",
-                    key=f"{key_prefix}_chk_select_all",
-                    value=(n_sel == total)
-                )
-                if st.session_state.get(f"{key_prefix}_prev_select_all") != chk_all_items:
-                    for opt in sample_options:
-                        choice_dict[opt] = chk_all_items
-                    st.session_state[f"{key_prefix}_prev_select_all"] = chk_all_items
-
-            st.markdown("<hr style='margin: 4px 0 8px 0; border: none; border-top: 1px solid #E5E7EB;'/>", unsafe_allow_html=True)
-
-            with st.container(height=180):
-                for opt in matching_options:
-                    w_key = f"{key_prefix}_chk_{opt}"
-                    curr_val = choice_dict.get(opt, True)
-                    checked = st.checkbox(str(opt), value=curr_val, key=w_key)
-                    choice_dict[opt] = checked
-        else:
-            st.caption("No options available.")
-
-    active_items = [opt for opt in sample_options if choice_dict.get(opt, True)]
-    return active_items
-
-active_filters = []
-
-# Dynamically render AutoFilter popovers for each field chosen in Quadrant 1 (FILTERS)
-if selected_filter_fields:
-    st.markdown("#### Active Report Filters")
-    f_cols = st.columns(min(len(selected_filter_fields), 4))
-    
-    # Pre-defined known domains for common filters, fallback to distinct DuckDB sample
-    known_domains = {
-        'OPR_FLG': ['Y', 'N', 'BLANK'],
-        'CON_STATUS': ['In Service', 'Temporary Disconnection', 'Permanent Disconnection', 'BLANK'],
-        'BILL_CYC_CD': ['MRI', 'HV', 'MD01', 'MD03', 'SBM', 'QB01', 'BLANK'],
-        'LOAD_UNIT': ['KW', 'KVA', 'BHP', 'BLANK'],
-        'DISCOM': DISCOMS,
-        'SUPPLY_TYPE': ['10', '20', '60', '11', '22', '62TA', '93', '100', '101'],
-        'CONNECTION_TYPE': ['POSTPAID', 'PREPAID', 'BLANK'],
-        'PROJECT_AREA': ['RAPDRP', 'NON-RAPDRP', 'BLANK']
-    }
-    
-    for idx, f_field in enumerate(selected_filter_fields):
-        col_slot = f_cols[idx % 4]
-        with col_slot:
-            options_list = known_domains.get(f_field, ['Option A', 'Option B', 'Option C', 'BLANK'])
-            selected_items = render_excel_autofilter_popover(f_field, options_list, f"af_{f_field}")
-            if len(selected_items) < len(options_list):
-                active_filters.append({"field": f_field, "op": "IN", "value": selected_items})
+# ----------------- 4. AUTHENTIC CASCADING AUTOFILTERS (RULES #4, #7, #12) -----------------
+active_filters: List[Dict[str, Any]] = []
+custom_pred = ""
 
 with st.expander("Custom SQL Predicate Expression (Optional)", expanded=False):
     custom_pred = st.text_input(
-        "Enter Raw Predicate Expression (SQL WHERE syntax):",
-        placeholder="e.g. TRY_CAST(LOAD AS DOUBLE) >= 5 AND BILL_CYC_CD IN ('MRI', 'HV')",
-        help="Type any valid SQL predicate supported across all 155 master data columns."
+        "Raw SQL WHERE predicate (read-only expressions only):",
+        key="custom_predicate_input",
+        placeholder='e.g. TRY_CAST("LOAD" AS DOUBLE) >= 5 AND "BILL_CYC_CD" IN (\'MRI\', \'HV\')',
+        help="Optional read-only DuckDB filter across any column.",
     ).strip()
+    pred_ok, pred_err = validate_custom_predicate(custom_pred)
+    if not pred_ok:
+        st.error(pred_err)
+        st.stop()
 
-# ----------------- 5. EXECUTION BAR -----------------
+if selected_filter_fields:
+    st.markdown("#### Active Report Filters (Authentic Distinct Values via DuckDB)")
+    load_live_filters = st.toggle(
+        "Load live cascading distinct options from source files",
+        value=len(active_files) <= 15,
+        help=(
+            "Enabled automatically for small scopes (<=15 files). Toggle on to scan larger scopes "
+            "via cached DuckDB independent-exclusion queries."
+        ),
+    )
+
+    if load_live_filters:
+        # First pass: collect previously narrowed filter choices from session state
+        prior_filters: List[Dict[str, Any]] = []
+        for f_field in selected_filter_fields:
+            choice_state = st.session_state.get(f"af_choices_af_{f_field}")
+            if isinstance(choice_state, dict) and choice_state:
+                sel_vals = [opt for opt, is_on in choice_state.items() if is_on]
+                if len(sel_vals) < len(choice_state):
+                    prior_filters.append({"field": f_field, "op": "IN", "value": sel_vals})
+
+        f_cols = st.columns(min(len(selected_filter_fields), 4))
+        file_tuple = tuple(active_files)
+        for idx, f_field in enumerate(selected_filter_fields):
+            other_filters = [pf for pf in prior_filters if pf["field"] != f_field]
+            with f_cols[idx % 4]:
+                with st.spinner(f"Loading {f_field}..."):
+                    avail_opts = cached_distinct_values(
+                        files_sig=files_sig,
+                        file_tuple=file_tuple,
+                        target_field=f_field,
+                        other_filters_json=json.dumps(other_filters, sort_keys=True),
+                        custom_predicate=custom_pred,
+                    )
+                selected_items = render_excel_autofilter_popover(f_field, avail_opts, f"af_{f_field}")
+                if avail_opts and len(selected_items) < len(avail_opts):
+                    active_filters.append({"field": f_field, "op": "IN", "value": selected_items})
+    else:
+        st.caption(
+            f"Live distinct-value scan paused for {format_in(len(active_files))} files to keep UI instant. "
+            "Narrow Division(s) in the sidebar, switch to Fast Preview, or toggle live scanning above."
+        )
+
+
+# ----------------- 5. EXECUTION BAR (CACHED SIGNATURE — NO UNNECESSARY RERUNS) -----------------
+current_query_sig = json.dumps(
+    {
+        "files_sig": files_sig,
+        "rows": selected_rows,
+        "col": selected_col,
+        "values": configured_values,
+        "filters": active_filters,
+        "custom_pred": custom_pred,
+    },
+    sort_keys=True,
+)
+
 st.write("")
 run_col1, run_col2 = st.columns([2, 5])
 with run_col1:
     run_pivot = st.button("Run Pivot Table", type="primary", use_container_width=True)
 with run_col2:
-    st.caption("Executes multi-threaded DuckDB vectorized engine directly over master billing files.")
+    if (
+        "latest_query_sig" in st.session_state
+        and st.session_state["latest_query_sig"] != current_query_sig
+        and not run_pivot
+    ):
+        st.warning("Pivot configuration or filters changed. Click **Run Pivot Table** to refresh results.")
+    else:
+        st.caption("Executes parameterized multi-threaded DuckDB SQL directly on compressed master registers.")
 
-# Execute Pivot Query
-if run_pivot or "latest_pivot_df" in st.session_state:
+if run_pivot:
     if not selected_rows:
-        st.error("Please select at least one Row field in Quadrant ☰ ROWS.")
+        st.error("Please select at least one Row field in the ROWS quadrant.")
         st.stop()
 
-    with st.spinner("Calculating Pivot Table across master billing registers..."):
+    with st.spinner(f"Running DuckDB aggregation across {format_in(len(active_files))} file(s)..."):
         try:
-            sql = build_pivot_sql(
+            sql, params = build_pivot_sql(
                 file_list=active_files,
                 row_fields=selected_rows,
                 col_field=selected_col,
                 value_fields=configured_values,
-                filters=active_filters
+                filters=active_filters,
+                custom_predicate=custom_pred,
+                config=CONFIG,
             )
-            if custom_pred:
-                if "WHERE" in sql:
-                    sql = sql.replace("WHERE ", f"WHERE ({custom_pred}) AND ")
-                else:
-                    sql = sql.replace("GROUP BY", f"WHERE {custom_pred}\nGROUP BY")
-
-            raw_df, query_duration = execute_pivot_query(con, sql)
+            raw_df, query_duration = execute_pivot_query(con, sql, params)
+            total_matching_rows = count_matching_rows(
+                con,
+                file_list=active_files,
+                filters=active_filters,
+                custom_predicate=custom_pred,
+                config=CONFIG,
+            )
             st.session_state["latest_pivot_df"] = raw_df
             st.session_state["latest_query_duration"] = query_duration
             st.session_state["latest_sql"] = sql
-        except Exception as e:
-            st.error(f"Error executing DuckDB query: {e}")
-            st.code(sql, language="sql")
+            st.session_state["latest_params"] = params
+            st.session_state["latest_query_sig"] = current_query_sig
+            st.session_state["latest_snapshot"] = {
+                "files": list(active_files),
+                "rows": list(selected_rows),
+                "col": selected_col,
+                "values": list(configured_values),
+                "filters": list(active_filters),
+                "custom_pred": custom_pred,
+                "total_matching_rows": total_matching_rows,
+            }
+        except Exception as exc:
+            logger.exception("DuckDB pivot query failed")
+            st.error(f"Error executing DuckDB query: {exc}")
             st.stop()
 
-    raw_df = st.session_state["latest_pivot_df"]
-    query_duration = st.session_state["latest_query_duration"]
-    sql = st.session_state["latest_sql"]
 
-    # Results metrics strip
+# ----------------- 6. RESULTS AREA (TABLE | CHART | DRILL-DOWN & EXPORT) -----------------
+if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_state:
+    raw_df: pd.DataFrame = st.session_state["latest_pivot_df"]
+    query_duration: float = st.session_state["latest_query_duration"]
+    sql: str = st.session_state["latest_sql"]
+    params: List[Any] = st.session_state["latest_params"]
+    snap: Dict[str, Any] = st.session_state["latest_snapshot"]
+
+    snap_rows: List[str] = snap["rows"]
+    snap_col: Optional[str] = snap["col"]
+    snap_vals: List[Dict[str, str]] = snap["values"]
+    snap_filters: List[Dict[str, Any]] = snap["filters"]
+    snap_custom_pred: str = snap["custom_pred"]
+    snap_files: List[str] = snap["files"]
+    total_matching_rows: int = snap["total_matching_rows"]
+
+    pivot_matrix, gt_info, value_meta = reshape_to_pivot_matrix(
+        raw_df,
+        row_fields=snap_rows,
+        col_field=snap_col,
+        value_fields=snap_vals,
+        show_grand_total=True,
+    )
+    meta_by_col = {m["col"]: m for m in value_meta}
+
+    # KPI metrics strip (Rule #8)
     rm1, rm2, rm3, rm4 = st.columns(4)
     rm1.metric("Execution runtime", f"{query_duration:.2f} s")
-    rm2.metric("Result rows", f"{len(raw_df):,}")
-    primary_metric_val = raw_df.iloc[:, -1].sum() if not raw_df.empty else 0
-    rm3.metric("Primary metric sum", f"{format_in(primary_metric_val, 2)}")
-    rm4.metric("Files scanned", f"{len(active_files)} / {len(catalog_df)}")
+    rm2.metric("Matching records", format_in(total_matching_rows))
+    rm3.metric("Summary groups", format_in(len(raw_df)))
+    rm4.metric("Files scanned", f"{format_in(len(snap_files))} / {format_in(len(catalog_df))}")
 
-    # ----------------- 6. RESULTS TABS (TABLE | CHART | EXPORT & SQL) -----------------
-    tab_table, tab_chart, tab_export = st.tabs(["Table", "Chart", "Export & SQL"])
-
-    pivot_matrix, gt_info, metric_aliases = reshape_to_pivot_matrix(
-        raw_df,
-        row_fields=selected_rows,
-        col_field=selected_col,
-        value_fields=configured_values,
-        show_grand_total=True
-    )
+    tab_table, tab_chart, tab_export = st.tabs(["Table", "Chart", "Drill-Down, Export & SQL"])
 
     with tab_table:
-        # Excel Report Filter summary banner above table
-        if active_filters:
-            filter_summary_pills = " &nbsp;|&nbsp; ".join([f"<b>{f['field']}:</b> {', '.join(f['value'])}" for f in active_filters])
-            render_html(f"""
-            <div class="excel-filter-bar">
-                <span class="excel-filter-label">Report Filters Active:</span>
-                <span style="font-size: 13px; color: #1D4ED8;">{filter_summary_pills}</span>
-            </div>
-            """)
+        if snap_filters or snap_custom_pred:
+            parts = [
+                f"<b>{html.escape(f['field'])}:</b> {html.escape(', '.join(str(x) for x in f['value']) or '(None)')}"
+                for f in snap_filters
+            ]
+            if snap_custom_pred:
+                parts.append(f"<b>Custom:</b> <code>{html.escape(snap_custom_pred)}</code>")
+            render_html(
+                f"""
+                <div class="excel-filter-bar">
+                    <span class="excel-filter-label">Active Filters:</span>
+                    <span style="font-size:13px; color:#1D4ED8;">{" &nbsp;|&nbsp; ".join(parts)}</span>
+                </div>
+                """
+            )
 
-        # Render Table with 100% visible, non-truncated, beautifully styled headers
-        table_headers = list(pivot_matrix.columns)
+        if pivot_matrix.empty:
+            st.info("No records match the active filters.")
+        elif not snap_col:
+            header_th = []
+            for col in pivot_matrix.columns:
+                if col in meta_by_col:
+                    header_th.append(f'<th class="num">{html.escape(meta_by_col[col]["label"])}</th>')
+                else:
+                    header_th.append(f"<th>{html.escape(str(col))}</th>")
 
-        if not selected_col:
-            # 1D Tabular Mode: Headers clearly visible with auto-fit and wrapping
-            gt_df = gt_info
-            header_th_html = []
-            for h in table_headers:
-                is_num = h in metric_aliases
-                cls = ' class="num"' if is_num else ''
-                header_th_html.append(f"<th{cls}>{html.escape(str(h))}</th>")
-                
-            rows_tr_html = []
-            for _, row in pivot_matrix.iterrows():
-                td_html = []
-                for h in table_headers:
-                    val = row[h]
-                    if h in metric_aliases:
-                        td_html.append(f'<td class="num">{format_in(val, 2)}</td>')
+            body_rows = []
+            for row_dict in pivot_matrix.to_dict(orient="records"):
+                tds = []
+                for col in pivot_matrix.columns:
+                    val = row_dict[col]
+                    if col in meta_by_col:
+                        tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
                     else:
-                        td_html.append(f'<td>{html.escape(str(val))}</td>')
-                rows_tr_html.append(f"<tr>{''.join(td_html)}</tr>")
-                
-            gt_tr_html = ""
-            if gt_df is not None and not gt_df.empty:
+                        tds.append(f"<td>{html.escape(str(val))}</td>")
+                body_rows.append(f"<tr>{''.join(tds)}</tr>")
+
+            gt_tr = ""
+            if gt_info is not None and not gt_info.empty:
                 gt_tds = []
-                for h in table_headers:
-                    val = gt_df[h].iloc[0] if h in gt_df else ""
-                    if h in metric_aliases:
-                        gt_tds.append(f'<td class="num">{format_in(val, 2)}</td>')
+                for col in pivot_matrix.columns:
+                    val = gt_info[col].iloc[0] if col in gt_info.columns else ""
+                    if col in meta_by_col:
+                        gt_tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
                     else:
-                        gt_tds.append(f'<td><b>{html.escape(str(val))}</b></td>')
-                gt_tr_html = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
+                        gt_tds.append(f"<td><b>{html.escape(str(val))}</b></td>")
+                gt_tr = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
 
-            html_table = f"""
-            <div class="table-container">
-                <table class="custom-table">
-                    <thead>
-                        <tr>{''.join(header_th_html)}</tr>
-                    </thead>
-                    <tbody>
-                        {''.join(rows_tr_html)}
-                        {gt_tr_html}
-                    </tbody>
-                </table>
-            </div>
-            """
-            render_html(html_table)
-
+            render_html(
+                f"""
+                <div class="table-container">
+                    <table class="custom-table">
+                        <thead><tr>{"".join(header_th)}</tr></thead>
+                        <tbody>{"".join(body_rows)}{gt_tr}</tbody>
+                    </table>
+                </div>
+                """
+            )
         else:
-            # 2D Cross-Tabulation Mode: Render clean multi-tier Excel header
-            # Tier 1: Row Labels (spanning row fields), Column Labels: COL_NAME (spanning columns), Grand Total
-            col_dim_values = [c for c in table_headers if c not in selected_rows and c != 'Grand Total']
-            row_span_cnt = len(selected_rows)
-            col_span_cnt = len(col_dim_values)
+            # 2D cross-tab with clear multi-tier Excel headers
+            col_headers = [c for c in pivot_matrix.columns if c not in snap_rows]
+            tier1 = [
+                f'<th colspan="{len(snap_rows)}">Row Labels ({html.escape(" / ".join(snap_rows))})</th>',
+                f'<th colspan="{len(col_headers)}" style="text-align:center;">Column Labels: {html.escape(snap_col)}</th>',
+            ]
+            tier2 = [f"<th>{html.escape(str(r))}</th>" for r in snap_rows] + [
+                f'<th class="num">{html.escape(str(c))}</th>' for c in col_headers
+            ]
 
-            tier1_html = []
-            tier1_html.append(f'<th colspan="{row_span_cnt}">Row Labels ({" / ".join(selected_rows)})</th>')
-            if col_span_cnt > 0:
-                tier1_html.append(f'<th colspan="{col_span_cnt}" style="text-align:center; background-color:#1E293B !important;">Column Labels: {html.escape(selected_col)}</th>')
-            tier1_html.append(f'<th class="num" style="background-color:#1E293B !important;">Grand Total</th>')
-
-            # Tier 2: Individual Column Names
-            tier2_html = []
-            for r in selected_rows:
-                tier2_html.append(f'<th>{html.escape(str(r))}</th>')
-            for c in col_dim_values:
-                tier2_html.append(f'<th class="num">{html.escape(str(c))}</th>')
-            tier2_html.append(f'<th class="num">Total</th>')
-
-            rows_tr_html = []
-            for _, row in pivot_matrix.iterrows():
-                is_gt_row = any("GRAND TOTAL" in str(row[r]).upper() for r in selected_rows if r in row)
-                row_cls = " class='grand-total-row'" if is_gt_row else ""
-                td_html = []
-                for h in table_headers:
-                    val = row[h]
-                    if h in selected_rows:
-                        td_html.append(f'<td>{html.escape(str(val))}</td>')
+            body_rows = []
+            for row_dict in pivot_matrix.to_dict(orient="records"):
+                tds = []
+                for col in pivot_matrix.columns:
+                    val = row_dict[col]
+                    if col in meta_by_col:
+                        tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
                     else:
-                        td_html.append(f'<td class="num">{format_in(val, 2)}</td>')
-                rows_tr_html.append(f"<tr{row_cls}>{''.join(td_html)}</tr>")
+                        tds.append(f"<td>{html.escape(str(val))}</td>")
+                body_rows.append(f"<tr>{''.join(tds)}</tr>")
 
-            html_table = f"""
-            <div class="table-container">
-                <table class="custom-table">
-                    <thead>
-                        <tr class="tier1-header">{''.join(tier1_html)}</tr>
-                        <tr>{''.join(tier2_html)}</tr>
-                    </thead>
-                    <tbody>
-                        {''.join(rows_tr_html)}
-                    </tbody>
-                </table>
-            </div>
-            """
-            render_html(html_table)
+            gt_tr = ""
+            if gt_info is not None and not gt_info.empty:
+                gt_tds = []
+                for col in pivot_matrix.columns:
+                    val = gt_info[col].iloc[0] if col in gt_info.columns else ""
+                    if col in meta_by_col:
+                        gt_tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
+                    else:
+                        gt_tds.append(f"<td><b>{html.escape(str(val))}</b></td>")
+                gt_tr = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
+
+            render_html(
+                f"""
+                <div class="table-container">
+                    <table class="custom-table">
+                        <thead>
+                            <tr class="tier1-header">{"".join(tier1)}</tr>
+                            <tr>{"".join(tier2)}</tr>
+                        </thead>
+                        <tbody>{"".join(body_rows)}{gt_tr}</tbody>
+                    </table>
+                </div>
+                """
+            )
+
+        # Quick 1:1 count parity notice for COUNT metrics
+        count_specs = [v for v in snap_vals if is_count_metric(v["agg"]) and "DISTINCT" not in v["agg"].upper()]
+        if count_specs and count_specs[0]["alias"] in raw_df.columns:
+            sum_of_counts = int(round(float(raw_df[count_specs[0]["alias"]].sum())))
+            parity_ok, parity_msg = verify_count_parity(total_matching_rows, sum_of_counts, label="Summary vs Source")
+            badge_cls = "parity-badge-ok" if parity_ok else "parity-badge-warn"
+            render_html(f'<span class="{badge_cls}">{html.escape(parity_msg)}</span>')
 
     with tab_chart:
-        if len(raw_df) > 0 and len(selected_rows) > 0:
-            chart_metric = configured_values[0]['label']
-            if chart_metric in raw_df.columns:
-                primary_row = selected_rows[0]
-                top_df = raw_df.groupby(primary_row, as_index=False)[chart_metric].sum().sort_values(by=chart_metric, ascending=False).head(20)
+        if raw_df.empty:
+            st.info("No data to chart.")
+        else:
+            metric_options = {v["label"]: v for v in snap_vals if v["alias"] in raw_df.columns}
+            if metric_options:
+                chosen_label = st.selectbox("Chart Metric:", options=list(metric_options.keys()), index=0)
+                chosen_spec = metric_options[chosen_label]
+                primary_row = snap_rows[0]
+                chart_df = (
+                    raw_df.groupby(primary_row, as_index=False)[chosen_spec["alias"]]
+                    .sum()
+                    .sort_values(by=chosen_spec["alias"], ascending=False)
+                    .head(CONFIG.max_chart_groups)
+                )
+                chart_df["_formatted"] = chart_df[chosen_spec["alias"]].map(
+                    lambda x: format_metric_value(x, chosen_spec["agg"])
+                )
                 fig = px.bar(
-                    top_df,
+                    chart_df,
                     x=primary_row,
-                    y=chart_metric,
-                    title=f"Top 20 {primary_row} by {chart_metric}",
-                    labels={chart_metric: chart_metric, primary_row: primary_row},
-                    color_discrete_sequence=["#1D4ED8"]
+                    y=chosen_spec["alias"],
+                    text="_formatted",
+                    title=f"Top {CONFIG.max_chart_groups} {primary_row} by {chosen_label}",
+                    labels={chosen_spec["alias"]: chosen_label, primary_row: primary_row},
+                    color_discrete_sequence=["#1D4ED8"],
+                )
+                fig.update_traces(
+                    textposition="outside",
+                    hovertemplate=f"{primary_row}: %{{x}}<br>{chosen_label}: %{{text}}<extra></extra>",
                 )
                 fig.update_layout(
                     plot_bgcolor="#FFFFFF",
                     paper_bgcolor="#FFFFFF",
                     font_family="Inter",
-                    margin=dict(l=20, r=20, t=40, b=20),
-                    height=380
+                    margin=dict(l=20, r=20, t=48, b=20),
+                    height=420,
                 )
                 st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info("Select a valid metric to render chart.")
 
     with tab_export:
-        st.markdown("##### Download Generated Pivot Summary")
+        st.markdown("##### 1. Export Summary Pivot Table")
         e_c1, e_c2 = st.columns(2)
         with e_c1:
+            excel_df = pivot_matrix.copy()
+            if not snap_col:
+                excel_df = excel_df.rename(columns={m["col"]: m["label"] for m in value_meta})
+                gt_excel = gt_info.rename(columns={m["col"]: m["label"] for m in value_meta}) if gt_info is not None else None
+                meta_excel = [{**m, "col": m["label"]} for m in value_meta]
+            else:
+                gt_excel = gt_info
+                meta_excel = value_meta
+
             excel_buffer = io.BytesIO()
             export_pivot_to_excel(
-                pivot_df=pivot_matrix,
+                pivot_df=excel_df,
                 output_path=excel_buffer,
-                title="UPPCL Master Billing Dynamic Pivot Summary",
-                gt_df=gt_info if not selected_col else None
+                title=f"UPPCL Billing Analytics — {CONFIG.billing_period_label}",
+                row_fields=snap_rows,
+                gt_df=gt_excel,
+                value_meta=meta_excel,
+                config=CONFIG,
             )
             st.download_button(
-                label="Download Formatted Excel (.xlsx)",
+                label="Download Summary Excel (.xlsx)",
                 data=excel_buffer.getvalue(),
                 file_name=f"UPPCL_Pivot_Summary_{time.strftime('%Y%m%d_%H%M%S')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
+                use_container_width=True,
             )
         with e_c2:
-            csv_data = pivot_matrix.to_csv(index=False).encode('utf-8')
+            csv_bytes = excel_df.to_csv(index=False).encode("utf-8")
             st.download_button(
                 label="Download Summary CSV (.csv)",
-                data=csv_data,
+                data=csv_bytes,
                 file_name=f"UPPCL_Pivot_Summary_{time.strftime('%Y%m%d_%H%M%S')}.csv",
                 mime="text/csv",
-                use_container_width=True
+                use_container_width=True,
             )
 
         st.markdown("---")
-        st.markdown("##### Executed SQL Query")
-        st.code(sql, language="sql")
+        st.markdown("##### 2. Drill-Down Detailed Record List (Strict 1:1 Parity — Rules #6 & #13.9)")
+        st.caption(
+            "Select Grand Total or any specific row group below to export the exact source records "
+            "contributing to that summary count using tiered DuckDB exports."
+        )
+
+        # Build selectable drill-down targets from the summary table
+        group_options: List[str] = ["GRAND TOTAL (All Filtered Records)"]
+        group_rows: Dict[str, Dict[str, Any]] = {}
+        for idx, rec in enumerate(raw_df.head(500).to_dict(orient="records")):
+            label_parts = [f"{r}={rec[r]}" for r in snap_rows]
+            if snap_col:
+                label_parts.append(f"{snap_col}={rec[snap_col]}")
+            g_label = " | ".join(label_parts)
+            if g_label not in group_rows:
+                group_options.append(g_label)
+                group_rows[g_label] = rec
+
+        d_c1, d_c2 = st.columns([2.2, 1])
+        with d_c1:
+            selected_group = st.selectbox("Drill-down slice:", options=group_options, index=0)
+        with d_c2:
+            detail_fmt = st.selectbox("Export format:", options=["auto", "csv", "csv.gz", "xlsx"], index=0)
+
+        if st.button("Prepare Verified Detail Export", use_container_width=True):
+            drill_filters = list(snap_filters)
+            if selected_group != "GRAND TOTAL (All Filtered Records)":
+                rec = group_rows[selected_group]
+                for r in snap_rows:
+                    drill_filters.append({"field": r, "op": "=", "value": rec[r]})
+                if snap_col:
+                    drill_filters.append({"field": snap_col, "op": "=", "value": rec[snap_col]})
+
+            expected_cnt = count_matching_rows(
+                con,
+                file_list=snap_files,
+                filters=drill_filters,
+                custom_predicate=snap_custom_pred,
+                config=CONFIG,
+            )
+            total_cols = len(source_cols) + 4
+            resolved_fmt, fmt_notice = select_export_format(expected_cnt, total_cols, detail_fmt, config=CONFIG)
+            if fmt_notice:
+                st.info(fmt_notice)
+
+            detail_sql, detail_params = build_detail_sql(
+                file_list=snap_files,
+                filters=drill_filters,
+                custom_predicate=snap_custom_pred,
+                config=CONFIG,
+            )
+
+            out_dir = Path(CONFIG.output_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            out_file = out_dir / f"UPPCL_Detail_List_{stamp}.{resolved_fmt}"
+
+            with st.spinner(f"Exporting {format_in(expected_cnt)} detail row(s) as .{resolved_fmt}..."):
+                if resolved_fmt == "csv":
+                    actual_cnt, elapsed = export_query_to_csv_native(con, detail_sql, detail_params, out_file, compress_gzip=False)
+                elif resolved_fmt == "csv.gz":
+                    actual_cnt, elapsed = export_query_to_csv_native(con, detail_sql, detail_params, out_file, compress_gzip=True)
+                else:
+                    actual_cnt, elapsed = export_query_to_excel_streaming(con, detail_sql, detail_params, out_file, config=CONFIG)
+
+            parity_ok, parity_msg = verify_count_parity(expected_cnt, actual_cnt, label=out_file.name)
+            st.success(f"{parity_msg} | Saved to `{out_file}` | Elapsed: {elapsed:.2f} s")
+            if expected_cnt <= CONFIG.inline_detail_download_max_rows and out_file.exists():
+                mime_map = {
+                    "csv": "text/csv",
+                    "csv.gz": "application/gzip",
+                    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                }
+                st.download_button(
+                    label=f"Download {out_file.name} ({format_in(actual_cnt)} rows)",
+                    data=out_file.read_bytes(),
+                    file_name=out_file.name,
+                    mime=mime_map.get(resolved_fmt, "application/octet-stream"),
+                    use_container_width=True,
+                )
+            elif expected_cnt > CONFIG.inline_detail_download_max_rows:
+                st.caption(
+                    f"File saved directly to disk (`{out_file}`) because {format_in(expected_cnt)} rows "
+                    f"exceeds inline browser download limit ({format_in(CONFIG.inline_detail_download_max_rows)})."
+                )
+
+        st.markdown("---")
+        st.markdown("##### 3. Executed Parameterized DuckDB SQL")
+        st.code(inline_sql_params(sql, params), language="sql")

@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+r"""
+UPPCL Master Billing Analysis — Portable Standalone CMD Script (Rule #13).
+
+Self-contained executable script that runs independently from Windows CMD without
+relying on any project-specific modules or working directory.
+
+Examples:
+    python master_analysis_standalone.py
+    python master_analysis_standalone.py --discom KESCO --limit-files 2
+    python master_analysis_standalone.py --input "D:\Master Data\102026" --rows DISCOM,SUPPLY_TYPE --col LOAD_UNIT --values "ACCT_ID:COUNT,BILLED_AMOUNT:SUM" --format auto
+    python master_analysis_standalone.py --filter "BILL_CYC_CD=MRI,HV" --filter "OPR_FLG=Y" --format csv.gz
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# ----------------- DEPENDENCY CHECK (RULE #13.4) -----------------
+_MISSING_DEPS: List[str] = []
+try:
+    import duckdb
+except ImportError:
+    _MISSING_DEPS.append("duckdb")
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError:
+    _MISSING_DEPS.append("pandas")
+try:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+except ImportError:
+    _MISSING_DEPS.append("openpyxl")
+
+if _MISSING_DEPS:
+    print(
+        f"[ERROR] Missing required package(s): {', '.join(_MISSING_DEPS)}\n"
+        f"Install with: pip install {' '.join(_MISSING_DEPS)}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+# ----------------- STANDALONE CONFIGURATION -----------------
+DEFAULT_INPUT_DIR = os.getenv("MASTER_DATA_DIR", r"D:\Master Data\102026")
+DEFAULT_MAPPING_FILE = os.getenv(
+    "MAPPING_FILE_PATH",
+    r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx",
+)
+DEFAULT_GLOB = os.getenv("MASTER_FILE_GLOB", "*/*.csv.gz")
+DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+MISSING_LABEL = "-"
+
+# High-performance export thresholds (Rule #13.9)
+AUTO_EXCEL_MAX_ROWS = int(os.getenv("AUTO_EXCEL_MAX_ROWS", "100000"))
+AUTO_EXCEL_MAX_CELLS = int(os.getenv("AUTO_EXCEL_MAX_CELLS", "5000000"))
+STYLED_EXCEL_MAX_ROWS = int(os.getenv("STYLED_EXCEL_MAX_ROWS", "10000"))
+EXCEL_HARD_MAX_ROWS = 1_048_575
+STREAM_BATCH_SIZE = 10_000
+STREAM_PROGRESS_EVERY = 50_000
+
+MAPPING_SHEETS = [
+    ("Major Divisions", "Div_Code", "Division Name", "Circle Name", "Zone Name", "DISCOM", "District"),
+    ("All Div as per Billed Oct-25", "DIV_CODE", "DIV_NAME", "CIRCLE_NAME", "ZONE_NAME", "DISCOM", None),
+]
+DISCOM_PREFIX_MAP = {"DIV1": "PVVNL", "DIV2": "DVVNL", "DIV3": "MVVNL", "DIV4": "PuVVNL", "DIV5": "KESCO"}
+DERIVED_ADMIN_COLUMNS = ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"]
+ADMIN_JOIN_FIELDS = {"DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME", "DISTRICT"}
+
+NUMERIC_COLUMNS = {
+    "LOAD", "NO_OF_AC", "PAYOFF_BAL", "MULTIPLY_FACTOR", "LOOMS_GRTRTHN_60", "LOOMS_LESSTHN_60",
+    "OPENING_READING_KWH", "OPENING_READING_KVAH", "CLOSING_READING_KWH", "CLOSING_READING_KVAH",
+    "CLOSE_READING", "CONSUMPTION_KWH", "CONSUMPTION_KVAH", "CONSUMPTION_CURR_MNTH",
+    "CONSUMPTION_PREV_MNTH", "CONSUMPTION_PREV_TO_PREV_MNTH", "LAST_OK_READING", "MET_FAULTY_CNT",
+    "MDI", "ARREAR", "LPSC", "EC", "FC", "REBATES", "MIN_CHARGES", "FUEL_SURCHARGE",
+    "DEMAND_AMT", "LTMETERING_CHARGES", "CAP_CHARGES", "REG_SURCHARGE", "REG_SURCHARGE_2",
+    "ELECTRICITY_DUTY", "TARIFF_ADJUSTMENTS", "PROV_ADJUSTMENTS", "CURRENT_CYCLE_LPSC",
+    "CURRENT_ASSESSMENT", "ENERGY_AMT", "NON_ENERGY_AMT", "BILLED_AMOUNT", "DUE_DATE_REBATE",
+    "CROSS_SUBS", "PTW_SUBS", "TARIFF_SUBS", "POWERLOOM_SUBS", "WMCR_SUBS", "WMCR_UI",
+    "PAY_AMT", "TOTAL_PAY_AMT", "TOTAL_OUTSTANDING", "INOP_AMT", "ADVANCE", "CA_EX_SUBS",
+    "KW_CONSUMPTION", "KVAH_CONSUMPTION", "KWH_CONSUMPTION", "KVE_CONSUMPTION", "KWHE_CONSUMPTION",
+    "KVHX_CONSUMPTION", "KWHX_CONSUMPTION", "POWER_FACTOR",
+}
+
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_FORBIDDEN_PRED_RE = re.compile(
+    r"(;|--|/\*|\*/|\b(DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|ATTACH|DETACH|COPY|PRAGMA|EXPORT|IMPORT|CALL|REPLACE|TRUNCATE|INSTALL)\b)",
+    re.IGNORECASE,
+)
+
+
+# ----------------- INDIAN NUMBER FORMATTING (RULE #8) -----------------
+def format_in(val: Any, decimals: int = 0, prefix: str = "") -> str:
+    if val is None or pd.isna(val):
+        return MISSING_LABEL
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if np.isnan(num) or np.isinf(num):
+        return MISSING_LABEL
+    neg = num < 0
+    num = abs(num)
+    if decimals > 0:
+        int_part, dec_part = f"{num:.{decimals}f}".split(".")
+        dec_suffix = f".{dec_part}"
+    else:
+        int_part = str(int(round(num)))
+        dec_suffix = ""
+    if len(int_part) <= 3:
+        grouped = int_part
+    else:
+        last3 = int_part[-3:]
+        rem = int_part[:-3]
+        groups: List[str] = []
+        while len(rem) > 2:
+            groups.insert(0, rem[-2:])
+            rem = rem[:-2]
+        if rem:
+            groups.insert(0, rem)
+        grouped = ",".join(groups) + "," + last3
+    return f"{'-' if neg else ''}{prefix}{grouped}{dec_suffix}"
+
+
+def sanitize_xml(val: Any) -> Any:
+    return _ILLEGAL_XML_RE.sub("", val) if isinstance(val, str) else val
+
+
+def quote_ident(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def escape_sql_lit(val: Any) -> str:
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def inline_params(sql: str, params: Sequence[Any]) -> str:
+    if not params:
+        return sql
+    it = iter(params)
+
+    def _sub(_m: re.Match[str]) -> str:
+        v = next(it)
+        if v is None:
+            return "NULL"
+        if isinstance(v, bool):
+            return "TRUE" if v else "FALSE"
+        if isinstance(v, (int, float, np.integer, np.floating)):
+            return str(v)
+        return escape_sql_lit(v)
+
+    return re.sub(r"\?", _sub, sql)
+
+
+def make_alias(label: str, idx: int) -> str:
+    alias = re.sub(r"[^a-zA-Z0-9_]", "_", label).strip("_")
+    alias = re.sub(r"_+", "_", alias)
+    return f"metric_{idx}_{alias}" if (not alias or alias[0].isdigit()) else alias
+
+
+def make_label(field: str, agg: str) -> str:
+    a = agg.upper()
+    if "DISTINCT" in a:
+        p = "Distinct Count of"
+    elif "COUNT" in a:
+        p = "Count of"
+    elif "AVG" in a or "MEAN" in a:
+        p = "Avg of"
+    elif "MIN" in a:
+        p = "Min of"
+    elif "MAX" in a:
+        p = "Max of"
+    else:
+        p = "Sum of"
+    return f"{p} {field}"
+
+
+def field_expr(col: str) -> str:
+    u = col.upper()
+    m = escape_sql_lit(MISSING_LABEL)
+    if u in {"ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"}:
+        return f"COALESCE(NULLIF(TRIM(m.{quote_ident(u)}), ''), {m})"
+    if u == "DISTRICT":
+        return f"COALESCE(NULLIF(TRIM(m.\"DISTRICT\"), ''), NULLIF(TRIM(d.\"DISTRICT\"), ''), {m})"
+    if u == "DISCOM":
+        whens = " ".join(
+            f"WHEN UPPER(TRIM(d.\"DIV_CODE\")) LIKE {escape_sql_lit(pfx + '%')} THEN {escape_sql_lit(dc)}"
+            for pfx, dc in DISCOM_PREFIX_MAP.items()
+        )
+        return f"COALESCE(NULLIF(m.\"DISCOM\", ''), CASE {whens} ELSE {m} END)"
+    return f"COALESCE(NULLIF(TRIM(d.{quote_ident(col)}), ''), {m})"
+
+
+def register_mapping(con: duckdb.DuckDBPyConnection, mapping_path: str) -> int:
+    div_map: Dict[str, Dict[str, str]] = {}
+    if mapping_path and os.path.exists(mapping_path):
+        for sheet, c_code, c_div, c_cir, c_zone, c_disc, c_dist in MAPPING_SHEETS:
+            try:
+                df = pd.read_excel(mapping_path, sheet_name=sheet)
+            except Exception as exc:
+                print(f"[WARN] Could not read sheet '{sheet}': {exc}", file=sys.stderr)
+                continue
+            if c_code not in df.columns:
+                continue
+
+            def _clean(col_name: Optional[str]) -> List[str]:
+                if not col_name or col_name not in df.columns:
+                    return [MISSING_LABEL] * len(df)
+                return (
+                    df[col_name]
+                    .astype(str)
+                    .str.strip()
+                    .replace({"": MISSING_LABEL, "nan": MISSING_LABEL, "None": MISSING_LABEL})
+                    .tolist()
+                )
+
+            codes = (
+                df[c_code]
+                .astype(str)
+                .str.strip()
+                .str.upper()
+                .replace({"NAN": "", "NONE": ""})
+                .tolist()
+            )
+            for code, dn, cir, zn, dc, dt in zip(
+                codes, _clean(c_div), _clean(c_cir), _clean(c_zone), _clean(c_disc), _clean(c_dist)
+            ):
+                if code and code not in div_map:
+                    dc_norm = "PuVVNL" if dc.upper() in {"PUVNL", "PUVVNL"} else dc.upper()
+                    div_map[code] = {
+                        "DIVISION_NAME": dn,
+                        "CIRCLE_NAME": cir,
+                        "ZONE_NAME": zn,
+                        "DISCOM": dc_norm,
+                        "DISTRICT": dt,
+                    }
+    else:
+        print(f"[WARN] Division mapping file not found: {mapping_path}", file=sys.stderr)
+
+    cols = ["DIV_CODE", "DIVISION_NAME", "CIRCLE_NAME", "ZONE_NAME", "DISCOM", "DISTRICT"]
+    rows = [{"DIV_CODE": k, **v} for k, v in div_map.items()]
+    df_map = pd.DataFrame(rows) if rows else pd.DataFrame(columns=cols)
+    con.register("_map_src", df_map)
+    con.execute("CREATE OR REPLACE TABLE div_map AS SELECT DIV_CODE, DIVISION_NAME, CIRCLE_NAME, ZONE_NAME, DISCOM, DISTRICT FROM _map_src")
+    con.unregister("_map_src")
+    return len(df_map)
+
+
+def scan_files(
+    input_dir: str,
+    discoms: Sequence[str],
+    divisions: Sequence[str],
+    limit_files: Optional[int],
+) -> List[str]:
+    root = Path(input_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Input directory not found: {input_dir}")
+    discom_set = {d.strip().upper() for d in discoms if d.strip()}
+    div_set = {d.strip().upper() for d in divisions if d.strip()}
+
+    matched: List[str] = []
+    for path in sorted(root.glob(DEFAULT_GLOB)):
+        if not path.is_file():
+            continue
+        parent_u = path.parent.name.upper()
+        if discom_set and parent_u not in discom_set:
+            continue
+        if div_set:
+            m = re.search(r"(DIV\d+)", path.name, re.IGNORECASE)
+            dcode = m.group(1).upper() if m else ""
+            if dcode not in div_set:
+                continue
+        matched.append(str(path).replace("\\", "/"))
+    if limit_files and limit_files > 0:
+        matched = matched[:limit_files]
+    return matched
+
+
+def parse_filters(raw_filters: Sequence[str]) -> List[Dict[str, Any]]:
+    parsed: List[Dict[str, Any]] = []
+    for item in raw_filters:
+        if "=" not in item:
+            raise ValueError(f"Invalid --filter '{item}'. Expected format: FIELD=VAL1,VAL2")
+        field, vals_str = item.split("=", 1)
+        vals = [v.strip() for v in vals_str.split(",") if v.strip()]
+        parsed.append({"field": field.strip(), "op": "IN", "value": vals})
+    return parsed
+
+
+def parse_values(raw_values: str) -> List[Dict[str, str]]:
+    specs: List[Dict[str, str]] = []
+    used = set()
+    for idx, token in enumerate(raw_values.split(",")):
+        token = token.strip()
+        if not token:
+            continue
+        if ":" in token:
+            field, agg = token.split(":", 1)
+        else:
+            field, agg = token, "SUM"
+        field, agg = field.strip(), agg.strip().upper()
+        label = make_label(field, agg)
+        alias = make_alias(label, idx)
+        while alias.lower() in used:
+            alias = f"{alias}_{idx}"
+        used.add(alias.lower())
+        specs.append({"field": field, "agg": agg, "label": label, "alias": alias})
+    if not specs:
+        raise ValueError("At least one metric must be specified in --values.")
+    return specs
+
+
+def build_where(filters: Sequence[Dict[str, Any]], custom_where: Optional[str]) -> Tuple[str, List[Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    for f in filters:
+        expr = field_expr(f["field"])
+        vals = f["value"]
+        if not vals:
+            clauses.append("1 = 0")
+            continue
+        ph = ", ".join("?" for _ in vals)
+        clauses.append(f"{expr} IN ({ph})")
+        params.extend(vals)
+    if custom_where and custom_where.strip():
+        if _FORBIDDEN_PRED_RE.search(custom_where):
+            raise ValueError("Disallowed SQL keyword or terminator in --where predicate.")
+        clauses.append(f"({custom_where.strip()})")
+    return (f"\nWHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+def choose_export_format(row_count: int, col_count: int, requested: str) -> Tuple[str, Optional[str]]:
+    req = requested.strip().lower()
+    if req in {"csv", "csv.gz"}:
+        return req, None
+    if req == "xlsx":
+        if row_count > EXCEL_HARD_MAX_ROWS:
+            return "csv", f"Rows ({format_in(row_count)}) exceed Excel limit ({format_in(EXCEL_HARD_MAX_ROWS)}); switching to .csv."
+        return "xlsx", None
+    cells = row_count * max(1, col_count)
+    if row_count > AUTO_EXCEL_MAX_ROWS or cells > AUTO_EXCEL_MAX_CELLS:
+        return (
+            "csv",
+            f"Auto-switched detailed list to .csv ({format_in(row_count)} rows x {col_count} cols = "
+            f"{format_in(cells)} cells > threshold {format_in(AUTO_EXCEL_MAX_ROWS)} rows / "
+            f"{format_in(AUTO_EXCEL_MAX_CELLS)} cells). Use --format xlsx to force Excel.",
+        )
+    return "xlsx", None
+
+
+def export_summary_xlsx(
+    df: pd.DataFrame,
+    out_path: Path,
+    val_specs: Sequence[Dict[str, str]],
+    row_fields: Sequence[str],
+    is_2d: bool,
+) -> float:
+    t0 = time.perf_counter()
+    count_cols = {s["label"] for s in val_specs if "COUNT" in s["agg"].upper()}
+    if len(df) > STYLED_EXCEL_MAX_ROWS:
+        wb = openpyxl.Workbook(write_only=True)
+        ws = wb.create_sheet("Pivot Summary")
+        ws.append([sanitize_xml(str(c)) for c in df.columns])
+        for row in df.itertuples(index=False, name=None):
+            ws.append([sanitize_xml(v) for v in row])
+        wb.save(out_path)
+        return time.perf_counter() - t0
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Pivot Summary"
+    hdr_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    hdr_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    gt_font = Font(name="Calibri", size=11, bold=True, color="0369A1")
+    gt_fill = PatternFill(start_color="E0F2FE", end_color="E0F2FE", fill_type="solid")
+    thin = Border(*(Side(style="thin", color="CBD5E1"),) * 4)
+    double_gt = Border(
+        top=Side(style="double", color="0284C7"),
+        bottom=Side(style="double", color="0284C7"),
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+    )
+
+    cols = [str(c) for c in df.columns]
+    ws.append(["UPPCL Master Billing Dynamic Pivot Summary (Standalone)"])
+    ws.cell(row=1, column=1).font = Font(name="Calibri", size=14, bold=True, color="0F172A")
+    ws.append([f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')} | Pure Authentic Portal Data"])
+    ws.append([])
+    ws.append(cols)
+    for i in range(1, len(cols) + 1):
+        c = ws.cell(row=4, column=i)
+        c.font, c.fill, c.border = hdr_font, hdr_fill, thin
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for row in df.itertuples(index=False, name=None):
+        ws.append([sanitize_xml(v) for v in row])
+        r_idx = ws.max_row
+        for ci, val in enumerate(row, 1):
+            cell = ws.cell(row=r_idx, column=ci)
+            cell.border = thin
+            if isinstance(val, (int, float, np.integer, np.floating)) and not pd.isna(val):
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "#,##,##0" if (isinstance(val, (int, np.integer)) or cols[ci - 1] in count_cols) else "#,##,##0.00"
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    # Grand total row
+    gt_vals: List[Any] = []
+    for i, c_name in enumerate(cols):
+        if c_name in row_fields:
+            gt_vals.append("GRAND TOTAL" if i == 0 else "")
+        elif pd.api.types.is_numeric_dtype(df[c_name]):
+            gt_vals.append(df[c_name].sum())
+        else:
+            gt_vals.append("")
+    ws.append(gt_vals)
+    gt_row = ws.max_row
+    for ci, val in enumerate(gt_vals, 1):
+        cell = ws.cell(row=gt_row, column=ci)
+        cell.font, cell.fill, cell.border = gt_font, gt_fill, double_gt
+        if isinstance(val, (int, float, np.integer, np.floating)) and not pd.isna(val):
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+            cell.number_format = "#,##,##0" if (isinstance(val, (int, np.integer)) or cols[ci - 1] in count_cols) else "#,##,##0.00"
+
+    for col in ws.columns:
+        max_len = max(len(str(c.value or "")) for c in col)
+        ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(max_len + 4, 14), 48)
+    ws.freeze_panes = "A5"
+    wb.save(out_path)
+    return time.perf_counter() - t0
+
+
+def export_detail_csv(
+    con: duckdb.DuckDBPyConnection,
+    sql: str,
+    params: Sequence[Any],
+    out_path: Path,
+    compress_gzip: bool,
+) -> Tuple[int, float]:
+    t0 = time.perf_counter()
+    inlined = inline_params(sql, params)
+    p_str = str(out_path).replace("\\", "/")
+    comp = ", COMPRESSION GZIP" if compress_gzip else ""
+    try:
+        con.execute(f"COPY ({inlined}) TO {escape_sql_lit(p_str)} (FORMAT CSV, HEADER true{comp})")
+        cnt = con.execute(f"SELECT COUNT(*) FROM ({sql})", list(params)).fetchone()
+        return (int(cnt[0]) if cnt else 0), time.perf_counter() - t0
+    except Exception as exc:
+        print(f"[WARN] Native DuckDB COPY fallback ({exc})", file=sys.stderr)
+        cur = con.execute(sql, list(params))
+        hdrs = [d[0] for d in cur.description] if cur.description else []
+        opener = (lambda p: gzip.open(p, "wt", encoding="utf-8", newline="")) if compress_gzip else (
+            lambda p: open(p, "w", encoding="utf-8", newline="")
+        )
+        n = 0
+        with opener(out_path) as fh:
+            w = csv.writer(fh)
+            if hdrs:
+                w.writerow(hdrs)
+            while True:
+                batch = cur.fetchmany(STREAM_BATCH_SIZE)
+                if not batch:
+                    break
+                w.writerows(batch)
+                n += len(batch)
+        return n, time.perf_counter() - t0
+
+
+def export_detail_xlsx_stream(
+    con: duckdb.DuckDBPyConnection,
+    sql: str,
+    params: Sequence[Any],
+    out_path: Path,
+) -> Tuple[int, float]:
+    t0 = time.perf_counter()
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet("Detailed List")
+    cur = con.execute(sql, list(params))
+    hdrs = [d[0] for d in cur.description] if cur.description else []
+    h_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    h_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    h_cells = []
+    for h in hdrs:
+        cell = openpyxl.cell.WriteOnlyCell(ws, value=sanitize_xml(str(h)))
+        cell.font, cell.fill = h_font, h_fill
+        h_cells.append(cell)
+    if h_cells:
+        ws.append(h_cells)
+
+    n = 0
+    nxt = STREAM_PROGRESS_EVERY
+    while True:
+        batch = cur.fetchmany(STREAM_BATCH_SIZE)
+        if not batch:
+            break
+        for row in batch:
+            ws.append([sanitize_xml(v) for v in row])
+        n += len(batch)
+        if n >= nxt:
+            print(f"  ... streamed {format_in(n)} rows")
+            nxt += STREAM_PROGRESS_EVERY
+    wb.save(out_path)
+    return n, time.perf_counter() - t0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="UPPCL Master Billing Dynamic Pivot (Standalone CLI)")
+    parser.add_argument("--input", default=DEFAULT_INPUT_DIR, help="Path to master data directory")
+    parser.add_argument("--mapping", default=DEFAULT_MAPPING_FILE, help="Path to UPPCL Division Code Mapping.xlsx")
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT_DIR), help="Output directory (default: ./output)")
+    parser.add_argument("--discom", default="", help="Comma-separated DISCOMs (e.g. KESCO,MVVNL)")
+    parser.add_argument("--division", default="", help="Comma-separated DIV_CODE values")
+    parser.add_argument("--limit-files", type=int, default=0, help="Limit number of files scanned (0 = all)")
+    parser.add_argument("--rows", default="DISCOM,SUPPLY_TYPE", help="Comma-separated row fields")
+    parser.add_argument("--col", default="", help="Optional column cross-tab field")
+    parser.add_argument("--values", default="ACCT_ID:COUNT,BILLED_AMOUNT:SUM", help="Metrics as FIELD:AGG,...")
+    parser.add_argument("--filter", action="append", default=[], help="Repeatable filter FIELD=VAL1,VAL2")
+    parser.add_argument("--where", default="", help="Optional read-only SQL WHERE predicate")
+    parser.add_argument("--format", default="auto", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format")
+    parser.add_argument("--skip-list", action="store_true", help="Export summary file only")
+    parser.add_argument("--threads", type=int, default=max(1, os.cpu_count() or 4), help="DuckDB CPU threads")
+    parser.add_argument("--memory-limit", default="12GB", help="DuckDB memory limit")
+    args = parser.parse_args()
+
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+
+    discoms = [x for x in args.discom.split(",") if x.strip()]
+    divisions = [x for x in args.division.split(",") if x.strip()]
+    row_fields = [x.strip() for x in args.rows.split(",") if x.strip()]
+    col_field = args.col.strip() or None
+    val_specs = parse_values(args.values)
+    filters = parse_filters(args.filter)
+
+    files = scan_files(args.input, discoms, divisions, args.limit_files or None)
+    if not files:
+        print(f"[ERROR] No files matched in {args.input}", file=sys.stderr)
+        return 1
+
+    print(f"[INFO] Files in scope: {format_in(len(files))} | Output dir: {out_dir}")
+
+    con = duckdb.connect(database=":memory:")
+    con.execute(f"SET threads TO {int(args.threads)};")
+    con.execute(f"SET memory_limit = {escape_sql_lit(args.memory_limit)};")
+    con.execute("SET preserve_insertion_order = false;")
+
+    mapped = register_mapping(con, args.mapping)
+    print(f"[INFO] Division mappings loaded: {format_in(mapped)}")
+
+    used_fields = {f.upper() for f in row_fields + ([col_field] if col_field else [])}
+    used_fields.update(f["field"].upper() for f in filters)
+    needs_join = bool(used_fields & ADMIN_JOIN_FIELDS)
+    files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
+    from_sql = f"FROM read_csv_auto({files_sql}, all_varchar=true, union_by_name=true) d"
+    if needs_join:
+        from_sql += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
+    where_sql, params = build_where(filters, args.where or None)
+
+    select_parts = [f"{field_expr(r)} AS {quote_ident(r)}" for r in row_fields]
+    group_parts = [field_expr(r) for r in row_fields]
+    if col_field:
+        select_parts.append(f"{field_expr(col_field)} AS {quote_ident(col_field)}")
+        group_parts.append(field_expr(col_field))
+    for spec in val_specs:
+        f_name, agg, alias = spec["field"], spec["agg"], quote_ident(spec["alias"])
+        target = field_expr(f_name) if f_name.upper() in DERIVED_ADMIN_COLUMNS else f"d.{quote_ident(f_name)}"
+        if "DISTINCT" in agg:
+            expr = f"COUNT(DISTINCT NULLIF(TRIM(CAST({target} AS VARCHAR)), ''))"
+        elif "COUNT" in agg:
+            expr = "COUNT(*)"
+        elif "AVG" in agg or "MEAN" in agg:
+            expr = f"AVG(TRY_CAST({target} AS DOUBLE))" if f_name in NUMERIC_COLUMNS else "COUNT(*)"
+        elif "MIN" in agg:
+            expr = f"MIN(TRY_CAST({target} AS DOUBLE))" if f_name in NUMERIC_COLUMNS else f"MIN({target})"
+        elif "MAX" in agg:
+            expr = f"MAX(TRY_CAST({target} AS DOUBLE))" if f_name in NUMERIC_COLUMNS else f"MAX({target})"
+        else:
+            expr = f"SUM(TRY_CAST({target} AS DOUBLE))" if f_name in NUMERIC_COLUMNS else "COUNT(*)"
+        select_parts.append(f"{expr} AS {alias}")
+
+    order_sql = "ORDER BY " + ", ".join(str(i + 1) for i in range(len(group_parts)))
+    pivot_sql = (
+        f"SELECT {', '.join(select_parts)}\n{from_sql}{where_sql}\n"
+        f"GROUP BY {', '.join(group_parts)}\n{order_sql}"
+    )
+
+    t_q = time.perf_counter()
+    raw_df = con.execute(pivot_sql, params).df()
+    q_elapsed = time.perf_counter() - t_q
+    expected_rows = int(con.execute(f"SELECT COUNT(*) {from_sql}{where_sql}", params).fetchone()[0])
+    print(f"[INFO] Pivot query complete in {q_elapsed:.2f}s | Source rows: {format_in(expected_rows)} | Groups: {format_in(len(raw_df))}")
+
+    # Reshape & export Summary
+    if col_field and not raw_df.empty:
+        v0 = val_specs[0]
+        pt = pd.pivot_table(raw_df, index=row_fields, columns=col_field, values=v0["alias"], aggfunc="sum", fill_value=0)
+        pt.columns = [str(c) for c in pt.columns]
+        pt["Grand Total"] = pt.sum(axis=1)
+        summary_df = pt.reset_index()
+    else:
+        summary_df = raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs})
+
+    summary_path = out_dir / f"master_pivot_summary_{stamp}.xlsx"
+    s_elapsed = export_summary_xlsx(summary_df, summary_path, val_specs, row_fields, is_2d=bool(col_field))
+    print(f"[SUMMARY] Exported {format_in(len(summary_df))} group(s) -> {summary_path} ({s_elapsed:.2f}s)")
+
+    # Parity check against COUNT metric if present
+    for spec in val_specs:
+        if spec["agg"] == "COUNT" and spec["alias"] in raw_df.columns:
+            sum_cnt = int(round(float(raw_df[spec["alias"]].sum())))
+            status = "[PARITY OK]" if sum_cnt == expected_rows else "[PARITY MISMATCH]"
+            print(f"{status} Summary {spec['label']}={format_in(sum_cnt)} vs SQL COUNT(*)={format_in(expected_rows)}")
+
+    # Export Detailed List (tiered per Rule #13.9)
+    if not args.skip_list:
+        detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, union_by_name=true) d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
+        derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in DERIVED_ADMIN_COLUMNS)
+        detail_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{where_sql}"
+        sample_cols = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", params).fetchall()
+        col_count = len(sample_cols)
+        resolved_fmt, notice = choose_export_format(expected_rows, col_count, args.format)
+        if notice:
+            print(f"[NOTICE] {notice}")
+
+        list_path = out_dir / f"master_detail_list_{stamp}.{resolved_fmt}"
+        if resolved_fmt == "csv":
+            actual_rows, l_elapsed = export_detail_csv(con, detail_sql, params, list_path, compress_gzip=False)
+        elif resolved_fmt == "csv.gz":
+            actual_rows, l_elapsed = export_detail_csv(con, detail_sql, params, list_path, compress_gzip=True)
+        else:
+            actual_rows, l_elapsed = export_detail_xlsx_stream(con, detail_sql, params, list_path)
+
+        status = "[PARITY OK]" if actual_rows == expected_rows else "[PARITY MISMATCH]"
+        print(
+            f"[LIST] Exported {format_in(actual_rows)} row(s) x {col_count} cols -> {list_path} "
+            f"({l_elapsed:.2f}s) | {status}"
+        )
+
+    con.close()
+    print("[DONE] Standalone execution completed successfully.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

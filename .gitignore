@@ -18,6 +18,11 @@ ENV/
 /output/cache/
 /temp/
 
+# Local exports & logs
+/output/
+*.log
+.env
+
 # Large data files
 *.csv.gz
 

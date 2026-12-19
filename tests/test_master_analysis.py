@@ -1,0 +1,205 @@
+"""
+Automated Tests & Reconciliation Validation Suite (Rule #10).
+
+Covers:
+  - Indian number formatting (`format_in`, `format_metric_value`, edge cases)
+  - SQL parameterization, empty IN(), identifier quoting, predicate safety
+  - Dynamic schema discovery & missing-value normalization ('-', zero synthetic data)
+  - 1D & 2D multi-metric pivot reshaping & Grand Totals
+  - Cascading distinct-value lookup with independent exclusion
+  - 1:1 count parity validation (`verify_count_parity`)
+  - Tiered export format thresholds & native DuckDB COPY / streaming Excel
+  - Standalone script independence & CLI execution
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import io
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import openpyxl
+import pandas as pd
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from config import AppConfig
+import duckdb_pivot_engine as dpe
+import master_schema as ms
+
+
+def _create_sample_csv_gz(target: Path, rows: list[dict[str, str]]) -> str:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    headers = list(rows[0].keys())
+    with gzip.open(target, "wt", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=headers)
+        w.writeheader()
+        w.writerows(rows)
+    return str(target).replace("\\", "/")
+
+
+@pytest.fixture()
+def sample_env(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    f1 = _create_sample_csv_gz(
+        data_dir / "KESCO" / "KESCO_DIV501011_OCT_2026.csv.gz",
+        [
+            {"ACCT_ID": "101", "DIV_CODE": "DIV501011", "SUPPLY_TYPE": "10", "LOAD_UNIT": "KW", "LOAD": "5", "BILLED_AMOUNT": "1000.5", "OPR_FLG": "Y", "CON_STATUS": "In Service", "BILL_CYC_CD": "MRI", "DISTRICT": "KANPUR", "NAME": "A\x00B"},
+            {"ACCT_ID": "102", "DIV_CODE": "DIV501011", "SUPPLY_TYPE": "20", "LOAD_UNIT": "KW", "LOAD": "10", "BILLED_AMOUNT": "2500", "OPR_FLG": "Y", "CON_STATUS": "In Service", "BILL_CYC_CD": "HV", "DISTRICT": "KANPUR", "NAME": "C'D"},
+            {"ACCT_ID": "103", "DIV_CODE": "DIV501011", "SUPPLY_TYPE": "", "LOAD_UNIT": "", "LOAD": "0", "BILLED_AMOUNT": "", "OPR_FLG": "N", "CON_STATUS": "TD", "BILL_CYC_CD": "SBM", "DISTRICT": "", "NAME": "E"},
+        ],
+    )
+    f2 = _create_sample_csv_gz(
+        data_dir / "DVVNL" / "DVVNL_DIV211211_OCT_2026.csv.gz",
+        [
+            {"ACCT_ID": "201", "DIV_CODE": "DIV211211", "SUPPLY_TYPE": "10", "LOAD_UNIT": "KVA", "LOAD": "25", "BILLED_AMOUNT": "10000", "OPR_FLG": "Y", "CON_STATUS": "In Service", "BILL_CYC_CD": "MRI", "DISTRICT": "AGRA", "NAME": "F"},
+            {"ACCT_ID": "201", "DIV_CODE": "DIV211211", "SUPPLY_TYPE": "10", "LOAD_UNIT": "KVA", "LOAD": "25", "BILLED_AMOUNT": "10000", "OPR_FLG": "Y", "CON_STATUS": "In Service", "BILL_CYC_CD": "MRI", "DISTRICT": "AGRA", "NAME": "F"},
+        ],
+    )
+    con = dpe.get_duckdb_connection(db_path=":memory:")
+    con.execute("CREATE TABLE div_map (DIV_CODE VARCHAR, DIVISION_NAME VARCHAR, CIRCLE_NAME VARCHAR, ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)")
+    con.execute("INSERT INTO div_map VALUES ('DIV501011','KANPUR DIV','CIRCLE 1','KANPUR ZONE','KESCO','KANPUR')")
+    yield con, data_dir, [f1, f2], tmp_path
+    con.close()
+
+
+def test_format_in_indian_grouping():
+    assert dpe.format_in(0) == "0"
+    assert dpe.format_in(999) == "999"
+    assert dpe.format_in(1000) == "1,000"
+    assert dpe.format_in(100000) == "1,00,000"
+    assert dpe.format_in(10000000) == "1,00,00,000"
+    assert dpe.format_in(-123456.78, 2, prefix="₹ ") == "-₹ 1,23,456.78"
+    assert dpe.format_in(None) == "-"
+    assert dpe.format_in(float("nan")) == "-"
+    assert dpe.format_metric_value(1250.0, "COUNT (Records)") == "1,250"
+    assert dpe.format_metric_value(1250.5, "SUM") == "1,250.50"
+
+
+def test_validate_custom_predicate_blocks_injection():
+    assert dpe.validate_custom_predicate('TRY_CAST("LOAD" AS DOUBLE) >= 5')[0] is True
+    assert dpe.validate_custom_predicate("1=1; DROP TABLE div_map")[0] is False
+    assert dpe.validate_custom_predicate("DELETE FROM div_map")[0] is False
+    assert dpe.validate_custom_predicate("1=1 -- comment")[0] is False
+
+
+def test_empty_filter_in_returns_zero_rows(sample_env):
+    con, _data_dir, files, _tmp = sample_env
+    sql, params = dpe.build_pivot_sql(
+        files,
+        row_fields=["DISCOM"],
+        value_fields=[{"field": "ACCT_ID", "agg": "COUNT (Records)"}],
+        filters=[{"field": "OPR_FLG", "op": "IN", "value": []}],
+    )
+    df, _ = dpe.execute_pivot_query(con, sql, params)
+    assert df.empty
+    assert dpe.count_matching_rows(con, files, filters=[{"field": "OPR_FLG", "op": "IN", "value": []}]) == 0
+
+
+def test_apostrophe_filter_parameterized_safely(sample_env):
+    con, _data_dir, files, _tmp = sample_env
+    cnt = dpe.count_matching_rows(con, files, filters=[{"field": "NAME", "op": "=", "value": "C'D"}])
+    assert cnt == 1
+
+
+def test_schema_discovery_and_missing_label(sample_env):
+    con, _data_dir, files, _tmp = sample_env
+    cols, discovered = ms.discover_master_columns(files[0], con=con)
+    assert discovered is True
+    assert "ACCT_ID" in cols and "BILLED_AMOUNT" in cols
+
+    # Blank values become '-' (never fake placeholders)
+    vals = dpe.get_distinct_filter_values(con, files, "SUPPLY_TYPE")
+    assert "-" in vals and "10" in vals and "20" in vals
+    assert "Option A" not in vals
+
+
+def test_cascading_independent_exclusion(sample_env):
+    con, _data_dir, files, _tmp = sample_env
+    active = [{"field": "DISCOM", "op": "IN", "value": ["DVVNL"]}]
+    load_units = dpe.get_distinct_filter_values(con, files, "LOAD_UNIT", active_filters=active)
+    assert load_units == ["KVA"]
+    # DISCOM itself excludes its own filter so user can still re-pick KESCO
+    discoms = dpe.get_distinct_filter_values(con, files, "DISCOM", active_filters=active)
+    assert set(discoms) == {"DVVNL", "KESCO"}
+
+
+def test_2d_multi_metric_reshape_and_parity(sample_env):
+    con, _data_dir, files, _tmp = sample_env
+    vals = [
+        {"field": "ACCT_ID", "agg": "COUNT (Records)"},
+        {"field": "BILLED_AMOUNT", "agg": "SUM"},
+    ]
+    sql, params = dpe.build_pivot_sql(files, row_fields=["DISCOM", "SUPPLY_TYPE"], col_field="LOAD_UNIT", value_fields=vals)
+    raw_df, _ = dpe.execute_pivot_query(con, sql, params)
+    matrix, gt_df, meta = dpe.reshape_to_pivot_matrix(raw_df, ["DISCOM", "SUPPLY_TYPE"], "LOAD_UNIT", vals)
+    assert gt_df is not None
+    # Both metrics must be present (no silent dropping)
+    assert any("Count of ACCT_ID" in m["col"] for m in meta)
+    assert any("Sum of BILLED_AMOUNT" in m["col"] for m in meta)
+    assert dpe.verify_count_parity(5, int(gt_df["Count of ACCT_ID | Grand Total"].iloc[0]), "test")[0] is True
+    assert dpe.verify_count_parity(5, 4, "mismatch")[0] is False
+
+
+def test_tiered_export_thresholds_and_xml_sanitization(sample_env):
+    con, _data_dir, files, tmp = sample_env
+    cfg = AppConfig(auto_excel_max_rows=10, auto_excel_max_cells=50, styled_excel_max_rows=2)
+    fmt, msg = dpe.select_export_format(11, 2, "auto", config=cfg)
+    assert fmt == "csv" and msg is not None
+    fmt2, _ = dpe.select_export_format(5, 2, "auto", config=cfg)
+    assert fmt2 == "xlsx"
+
+    detail_sql, detail_params = dpe.build_detail_sql(files)
+    csv_out = tmp / "detail.csv"
+    n_csv, _ = dpe.export_query_to_csv_native(con, detail_sql, detail_params, csv_out)
+    assert n_csv == 5 and csv_out.exists()
+
+    xlsx_out = tmp / "detail.xlsx"
+    n_xlsx, _ = dpe.export_query_to_excel_streaming(con, detail_sql, detail_params, xlsx_out)
+    assert n_xlsx == 5 and xlsx_out.exists()
+    wb = openpyxl.load_workbook(xlsx_out, read_only=True)
+    row_count = sum(1 for _ in wb.active.iter_rows()) - 1
+    wb.close()
+    assert row_count == 5
+
+
+def test_styled_excel_export_indian_format(sample_env):
+    con, _data_dir, files, tmp = sample_env
+    vals = [{"field": "ACCT_ID", "agg": "COUNT (Records)"}, {"field": "BILLED_AMOUNT", "agg": "SUM"}]
+    sql, params = dpe.build_pivot_sql(files, ["DISCOM"], value_fields=vals)
+    df, _ = dpe.execute_pivot_query(con, sql, params)
+    mat, gt, meta = dpe.reshape_to_pivot_matrix(df, ["DISCOM"], None, vals)
+    buf = io.BytesIO()
+    dpe.export_pivot_to_excel(mat, buf, gt_df=gt, value_meta=meta)
+    assert len(buf.getvalue()) > 1000
+
+
+def test_standalone_script_cli_end_to_end(sample_env):
+    _con, data_dir, _files, tmp = sample_env
+    out_dir = tmp / "standalone_out"
+    script = PROJECT_ROOT / "master_analysis_standalone.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input", str(data_dir),
+            "--mapping", str(tmp / "nonexistent_mapping.xlsx"),
+            "--output", str(out_dir),
+            "--rows", "DISCOM,SUPPLY_TYPE",
+            "--values", "ACCT_ID:COUNT,BILLED_AMOUNT:SUM",
+            "--format", "csv",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "[PARITY OK]" in proc.stdout
+    assert list(out_dir.glob("master_pivot_summary_*.xlsx"))
+    assert list(out_dir.glob("master_detail_list_*.csv"))

@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import gzip
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -512,6 +514,98 @@ def export_detail_xlsx_stream(
     return n, time.perf_counter() - t0
 
 
+def detect_ram_bytes() -> Tuple[int, int]:
+    """Detects `(total_bytes, available_bytes)` dynamically on Windows/Linux/macOS."""
+    try:
+        import psutil  # type: ignore
+
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available)
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            class _MS(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st_mem = _MS()
+            st_mem.dwLength = ctypes.sizeof(_MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st_mem)):
+                return int(st_mem.ullTotalPhys), int(st_mem.ullAvailPhys)
+        except Exception:
+            pass
+    if os.path.exists("/proc/meminfo"):
+        try:
+            info: Dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            tot = info.get("MemTotal", 0)
+            avl = info.get("MemAvailable", info.get("MemFree", 0))
+            if tot > 0:
+                return tot, max(0, avl or tot // 2)
+        except Exception:
+            pass
+    fb = 4 * 1024**3
+    return fb, fb // 2
+
+
+def compute_dynamic_limits(
+    temp_dir: str,
+    threads_override: Optional[int] = None,
+    mem_override: Optional[str] = None,
+    max_temp_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Computes host-appropriate DuckDB memory, threads, and disk-spill limits dynamically."""
+    cpus = max(1, os.cpu_count() or 2)
+    total_b, avail_b = detect_ram_bytes()
+    safe_b = max(512 * 1024**2, int(min(avail_b * 0.65, total_b * 0.50)))
+    safe_gib = safe_b / (1024**3)
+    mem_str = mem_override or os.getenv("DUCKDB_MEMORY_LIMIT") or (
+        f"{safe_gib:.1f}GiB" if safe_gib >= 1.0 else f"{max(512, safe_b // (1024**2))}MiB"
+    )
+    cpu_cap = max(1, cpus // 2) if cpus > 1 else 1
+    mem_cap = max(1, int(safe_gib / 0.75))
+    env_thr = os.getenv("DUCKDB_THREADS")
+    if threads_override and threads_override > 0:
+        threads = int(threads_override)
+    elif env_thr and env_thr.strip().isdigit() and int(env_thr.strip()) > 0:
+        threads = int(env_thr.strip())
+    else:
+        threads = max(1, min(cpus, cpu_cap, mem_cap))
+
+    p = Path(temp_dir).resolve()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        free_disk_gib = shutil.disk_usage(p).free / (1024**3)
+    except OSError:
+        free_disk_gib = 2.0
+    max_temp = max_temp_override or os.getenv("DUCKDB_MAX_TEMP_SIZE") or f"{max(1, int(free_disk_gib * 0.50))}GiB"
+    return {
+        "cpus": cpus,
+        "total_ram_gib": round(total_b / (1024**3), 2),
+        "avail_ram_gib": round(avail_b / (1024**3), 2),
+        "free_disk_gib": round(free_disk_gib, 1),
+        "threads": threads,
+        "memory_limit": mem_str,
+        "max_temp_size": max_temp,
+        "temp_dir": temp_dir,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="UPPCL Master Billing Dynamic Pivot (Standalone CLI)")
     parser.add_argument("--input", default=DEFAULT_INPUT_DIR, help="Path to master data directory")
@@ -527,8 +621,10 @@ def main() -> int:
     parser.add_argument("--where", default="", help="Optional read-only SQL WHERE predicate")
     parser.add_argument("--format", default="auto", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format")
     parser.add_argument("--skip-list", action="store_true", help="Export summary file only")
-    parser.add_argument("--threads", type=int, default=max(1, os.cpu_count() or 4), help="DuckDB CPU threads")
-    parser.add_argument("--memory-limit", default="12GB", help="DuckDB memory limit")
+    parser.add_argument("--threads", type=int, default=0, help="Override DuckDB threads (0 = dynamic)")
+    parser.add_argument("--memory-limit", default="", help="Override DuckDB memory limit (empty = dynamic)")
+    parser.add_argument("--temp-dir", default="", help="Override DuckDB disk-spill temp directory")
+    parser.add_argument("--max-temp-size", default="", help="Override DuckDB max temp spill size (empty = dynamic)")
     args = parser.parse_args()
 
     out_dir = Path(args.output)
@@ -547,11 +643,27 @@ def main() -> int:
         print(f"[ERROR] No files matched in {args.input}", file=sys.stderr)
         return 1
 
-    print(f"[INFO] Files in scope: {format_in(len(files))} | Output dir: {out_dir}")
+    spill_dir = args.temp_dir.strip() or os.getenv("DUCKDB_TEMP_DIR") or str(out_dir / ".duckdb_tmp")
+    Path(spill_dir).mkdir(parents=True, exist_ok=True)
+    limits = compute_dynamic_limits(
+        spill_dir,
+        threads_override=args.threads or None,
+        mem_override=args.memory_limit.strip() or None,
+        max_temp_override=args.max_temp_size.strip() or None,
+    )
+    print(
+        f"[INFO] Files in scope: {format_in(len(files))} | Output dir: {out_dir}\n"
+        f"[INFO] Host: {limits['cpus']} cores, {limits['avail_ram_gib']:.1f}/{limits['total_ram_gib']:.1f} GiB RAM free, "
+        f"{limits['free_disk_gib']:.1f} GiB disk free -> DuckDB: threads={limits['threads']}, "
+        f"memory_limit={limits['memory_limit']}, max_temp={limits['max_temp_size']}"
+    )
 
     con = duckdb.connect(database=":memory:")
-    con.execute(f"SET threads TO {int(args.threads)};")
-    con.execute(f"SET memory_limit = {escape_sql_lit(args.memory_limit)};")
+    con.execute(f"SET threads TO {int(limits['threads'])};")
+    con.execute(f"SET memory_limit = {escape_sql_lit(limits['memory_limit'])};")
+    con.execute(f"SET temp_directory = {escape_sql_lit(str(spill_dir).replace(os.sep, '/'))};")
+    con.execute(f"SET max_temp_directory_size = {escape_sql_lit(limits['max_temp_size'])};")
+    con.execute("SET enable_external_file_cache = false;")
     con.execute("SET preserve_insertion_order = false;")
 
     mapped = register_mapping(con, args.mapping)
@@ -561,7 +673,7 @@ def main() -> int:
     used_fields.update(f["field"].upper() for f in filters)
     needs_join = bool(used_fields & ADMIN_JOIN_FIELDS)
     files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
-    from_sql = f"FROM read_csv_auto({files_sql}, all_varchar=true, union_by_name=true) d"
+    from_sql = f"FROM read_csv_auto({files_sql}, all_varchar=true) d"
     if needs_join:
         from_sql += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
     where_sql, params = build_where(filters, args.where or None)
@@ -623,7 +735,7 @@ def main() -> int:
 
     # Export Detailed List (tiered per Rule #13.9)
     if not args.skip_list:
-        detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, union_by_name=true) d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
+        detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true) d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
         derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in DERIVED_ADMIN_COLUMNS)
         detail_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{where_sql}"
         sample_cols = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", params).fetchall()

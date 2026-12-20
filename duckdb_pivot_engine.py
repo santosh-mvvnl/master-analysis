@@ -30,7 +30,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
 
-from config import CONFIG, AppConfig
+from config import CONFIG, AppConfig, SystemResources, compute_dynamic_resources
 from master_schema import (
     DERIVED_ADMIN_COLUMNS,
     NUMERIC_COLUMNS,
@@ -254,16 +254,87 @@ def get_duckdb_connection(
     threads: Optional[int] = None,
     memory_limit: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
+    temp_dir: Optional[str] = None,
+    max_temp_size: Optional[str] = None,
+    config: AppConfig = CONFIG,
 ) -> duckdb.DuckDBPyConnection:
-    """Creates a configured DuckDB connection (`:memory:` or persistent `.duckdb` file)."""
+    """
+    Creates a DuckDB connection configured dynamically from the host system's
+    available RAM, CPU cores, and free disk space, with disk spilling enabled so
+    large multi-file scans never abort with an OOM error.
+    """
+    res = compute_dynamic_resources(
+        temp_dir=temp_dir or config.duckdb_temp_dir,
+        threads_override=threads,
+        memory_limit_override=memory_limit,
+        max_temp_size_override=max_temp_size,
+    )
     target_db = str(db_path) if db_path else ":memory:"
     if target_db != ":memory:":
         Path(target_db).parent.mkdir(parents=True, exist_ok=True)
+    spill_dir = Path(res.temp_directory)
+    spill_dir.mkdir(parents=True, exist_ok=True)
+
     con = duckdb.connect(database=target_db)
-    con.execute(f"SET threads TO {int(threads or CONFIG.duckdb_threads)};")
-    con.execute(f"SET memory_limit = {escape_sql_literal(memory_limit or CONFIG.duckdb_memory_limit)};")
+    con.execute(f"SET threads TO {int(res.duckdb_threads)};")
+    con.execute(f"SET memory_limit = {escape_sql_literal(res.duckdb_memory_limit)};")
+    con.execute(f"SET temp_directory = {escape_sql_literal(str(spill_dir).replace(os.sep, '/'))};")
+    con.execute(f"SET max_temp_directory_size = {escape_sql_literal(res.duckdb_max_temp_size)};")
+    con.execute("SET enable_external_file_cache = false;")
     con.execute("SET preserve_insertion_order = false;")
+    logger.info(
+        "DuckDB initialized dynamically: threads=%d, memory_limit=%s, temp_dir=%s, max_temp=%s "
+        "(host: %d cores, %.1f/%.1f GiB RAM free/total, %.1f GiB disk free)",
+        res.duckdb_threads,
+        res.duckdb_memory_limit,
+        spill_dir,
+        res.duckdb_max_temp_size,
+        res.cpu_count,
+        res.available_ram_gib,
+        res.total_ram_gib,
+        res.free_disk_gib,
+    )
     return con
+
+
+def get_active_duckdb_settings(con: duckdb.DuckDBPyConnection) -> Dict[str, str]:
+    """Reads live DuckDB resource settings from the active connection."""
+    rows = con.execute(
+        "SELECT name, value FROM duckdb_settings() "
+        "WHERE name IN ('threads','memory_limit','temp_directory','max_temp_directory_size','enable_external_file_cache')"
+    ).fetchall()
+    return {str(k): str(v) for k, v in rows}
+
+
+def plan_file_batches(
+    file_list: Sequence[str],
+    batch_target_mb: Optional[float] = None,
+    config: AppConfig = CONFIG,
+) -> List[List[str]]:
+    """
+    Splits `file_list` into memory-safe batches scaled dynamically to the host's
+    RAM budget (`batch_target_mb`, computed from current available/total RAM).
+    """
+    if not file_list:
+        return []
+    target_mb = float(batch_target_mb if batch_target_mb is not None else config.duckdb_batch_target_mb)
+    batches: List[List[str]] = []
+    current: List[str] = []
+    current_mb = 0.0
+    for fp in file_list:
+        try:
+            f_mb = os.path.getsize(fp) / (1024 * 1024)
+        except OSError:
+            f_mb = 16.0
+        if current and (current_mb + f_mb > target_mb):
+            batches.append(current)
+            current = []
+            current_mb = 0.0
+        current.append(fp)
+        current_mb += f_mb
+    if current:
+        batches.append(current)
+    return batches
 
 
 def register_division_mapping(
@@ -331,12 +402,22 @@ def _field_expr(f_name: str, config: AppConfig = CONFIG) -> str:
 def _build_files_from_clause(
     file_list: Sequence[str],
     needs_admin_join: bool,
+    union_by_name: bool = False,
 ) -> str:
     escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in file_list)
-    clause = f"FROM read_csv_auto([{escaped}], all_varchar=true, union_by_name=true) d"
+    union_opt = ", union_by_name=true" if union_by_name else ""
+    clause = f"FROM read_csv_auto([{escaped}], all_varchar=true{union_opt}) d"
     if needs_admin_join:
         clause += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
     return clause
+
+
+def _is_schema_mismatch_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("number of columns", "union_by_name", "column count", "not found in from clause", "does not have a column")
+    )
 
 
 def _build_where_clause(
@@ -435,6 +516,7 @@ def build_pivot_sql(
     filters: Optional[Sequence[Dict[str, Any]]] = None,
     custom_predicate: Optional[str] = None,
     limit: Optional[int] = None,
+    union_by_name: bool = False,
     config: AppConfig = CONFIG,
 ) -> Tuple[str, List[Any]]:
     """
@@ -492,7 +574,7 @@ def build_pivot_sql(
 
         select_items.append(f"{agg_expr} AS {alias}")
 
-    from_clause = _build_files_from_clause(file_list, needs_join)
+    from_clause = _build_files_from_clause(file_list, needs_join, union_by_name=union_by_name)
     where_clause, params = _build_where_clause(
         filters=filters,
         custom_predicate=custom_predicate,
@@ -517,6 +599,7 @@ def build_detail_sql(
     custom_predicate: Optional[str] = None,
     selected_columns: Optional[Sequence[str]] = None,
     limit: Optional[int] = None,
+    union_by_name: bool = False,
     config: AppConfig = CONFIG,
 ) -> Tuple[str, List[Any]]:
     """
@@ -539,7 +622,7 @@ def build_detail_sql(
         )
         select_sql = f"{derived_sql}, d.*"
 
-    from_clause = _build_files_from_clause(file_list, needs_join)
+    from_clause = _build_files_from_clause(file_list, needs_join, union_by_name=union_by_name)
     where_clause, params = _build_where_clause(
         filters=filters,
         custom_predicate=custom_predicate,
@@ -557,17 +640,201 @@ def count_matching_rows(
     custom_predicate: Optional[str] = None,
     config: AppConfig = CONFIG,
 ) -> int:
-    """Returns exact SQL COUNT(*) under identical filter conditions (Rule #6 parity)."""
+    """
+    Returns exact SQL COUNT(*) under identical filter conditions (Rule #6 parity).
+    Processes large file sets in RAM-scaled batches with automatic union_by_name fallback.
+    """
+    if not file_list:
+        return 0
     needs_join = _needs_admin_join([], filters)
-    from_clause = _build_files_from_clause(file_list, needs_join)
     where_clause, params = _build_where_clause(
         filters=filters,
         custom_predicate=custom_predicate,
         config=config,
     )
-    sql = f"SELECT COUNT(*) {from_clause}{where_clause}"
-    row = con.execute(sql, params).fetchone()
-    return int(row[0]) if row else 0
+    batches = plan_file_batches(file_list, config=config)
+    total = 0
+    for batch in batches:
+        for use_union in (False, True):
+            try:
+                from_clause = _build_files_from_clause(batch, needs_join, union_by_name=use_union)
+                sql = f"SELECT COUNT(*) {from_clause}{where_clause}"
+                row = con.execute(sql, params).fetchone()
+                total += int(row[0]) if row else 0
+                break
+            except Exception as exc:
+                if not use_union and _is_schema_mismatch_error(exc):
+                    continue
+                raise
+    return total
+
+
+def _can_batch_metrics(norm_vals: Sequence[Dict[str, str]]) -> bool:
+    """Returns True when all metrics can be combined exactly across file batches."""
+    for v in norm_vals:
+        agg_u = v["agg"].upper()
+        if "DISTINCT" in agg_u or "UNIQUE" in agg_u:
+            return False
+    return True
+
+
+def execute_pivot_batched(
+    con: duckdb.DuckDBPyConnection,
+    file_list: Sequence[str],
+    row_fields: Sequence[str],
+    col_field: Optional[str] = None,
+    value_fields: Optional[Sequence[Dict[str, Any]]] = None,
+    filters: Optional[Sequence[Dict[str, Any]]] = None,
+    custom_predicate: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    config: AppConfig = CONFIG,
+) -> Tuple[pd.DataFrame, int, float, str, List[Any], int]:
+    """
+    Memory-safe pivot runner sized dynamically from the host's RAM budget.
+      - Additive metrics (`SUM`, `COUNT`, `MIN`, `MAX`) and exact `AVG` (via SUM/COUNT)
+        are pre-aggregated per file batch and rolled up identically in DuckDB, returning
+        both the final pivot DataFrame and exact `total_matching_rows` in a SINGLE pass.
+      - Non-additive metrics (`COUNT DISTINCT`) run single-pass with DuckDB disk spilling
+        (`temp_directory` + dynamic `memory_limit`).
+    Returns `(pivot_df, total_matching_rows, elapsed_seconds, sql, params, batch_count)`.
+    """
+    if not file_list:
+        raise ValueError("No master files in scope to query.")
+    if not row_fields:
+        raise ValueError("At least one Row field must be selected.")
+    if not value_fields:
+        raise ValueError("At least one Value metric must be selected.")
+
+    t0 = time.perf_counter()
+    norm_vals = normalize_value_specs(value_fields)
+    dim_fields = list(row_fields) + ([col_field] if col_field else [])
+    needs_join = _needs_admin_join(dim_fields, filters)
+    where_clause, params = _build_where_clause(
+        filters=filters,
+        custom_predicate=custom_predicate,
+        config=config,
+    )
+
+    batches = plan_file_batches(file_list, config=config)
+
+    # Non-additive COUNT DISTINCT or single batch -> direct query (with disk-spill active)
+    if not _can_batch_metrics(norm_vals) or len(batches) <= 1:
+        for use_union in (False, True):
+            try:
+                sql, sql_params = build_pivot_sql(
+                    file_list=file_list,
+                    row_fields=row_fields,
+                    col_field=col_field,
+                    value_fields=norm_vals,
+                    filters=filters,
+                    custom_predicate=custom_predicate,
+                    union_by_name=use_union,
+                    config=config,
+                )
+                df = con.execute(sql, sql_params).df()
+                total_rows = count_matching_rows(
+                    con, file_list=file_list, filters=filters, custom_predicate=custom_predicate, config=config
+                )
+                return df, total_rows, time.perf_counter() - t0, sql, sql_params, 1
+            except Exception as exc:
+                if not use_union and _is_schema_mismatch_error(exc):
+                    logger.info("Schema variance detected; retrying pivot query with union_by_name=true.")
+                    continue
+                raise
+
+    # Build per-batch partial aggregate SQL (also captures exact __batch_row_count__)
+    group_exprs = [_field_expr(f, config=config) for f in dim_fields]
+    batch_selects = [f"{expr} AS {quote_ident(f)}" for f, expr in zip(dim_fields, group_exprs)]
+    batch_selects.append('COUNT(*) AS "__batch_row_count__"')
+
+    final_selects = [quote_ident(f) for f in dim_fields]
+    for idx, v in enumerate(norm_vals):
+        field = v["field"]
+        agg_u = v["agg"].upper()
+        alias_q = quote_ident(v["alias"])
+        is_num = field in NUMERIC_COLUMNS
+        target = _field_expr(field, config=config) if field.upper() in DERIVED_ADMIN_COLUMNS else f"d.{quote_ident(field)}"
+
+        if "AVG" in agg_u or "MEAN" in agg_u:
+            if is_num:
+                s_col = f"__avg_sum_{idx}__"
+                c_col = f"__avg_cnt_{idx}__"
+                batch_selects.append(f"SUM(TRY_CAST({target} AS DOUBLE)) AS {quote_ident(s_col)}")
+                batch_selects.append(f"COUNT(TRY_CAST({target} AS DOUBLE)) AS {quote_ident(c_col)}")
+                final_selects.append(
+                    f"SUM({quote_ident(s_col)}) / NULLIF(SUM({quote_ident(c_col)}), 0) AS {alias_q}"
+                )
+            else:
+                batch_selects.append(f"COUNT(*) AS {alias_q}")
+                final_selects.append(f"SUM({alias_q}) AS {alias_q}")
+        elif "COUNT" in agg_u:
+            batch_selects.append(f"COUNT(*) AS {alias_q}")
+            final_selects.append(f"SUM({alias_q}) AS {alias_q}")
+        elif "MIN" in agg_u:
+            expr = f"MIN(TRY_CAST({target} AS DOUBLE))" if is_num else f"MIN({target})"
+            batch_selects.append(f"{expr} AS {alias_q}")
+            final_selects.append(f"MIN({alias_q}) AS {alias_q}")
+        elif "MAX" in agg_u:
+            expr = f"MAX(TRY_CAST({target} AS DOUBLE))" if is_num else f"MAX({target})"
+            batch_selects.append(f"{expr} AS {alias_q}")
+            final_selects.append(f"MAX({alias_q}) AS {alias_q}")
+        else:  # SUM
+            expr = f"SUM(TRY_CAST({target} AS DOUBLE))" if is_num else "COUNT(*)"
+            batch_selects.append(f"{expr} AS {alias_q}")
+            final_selects.append(f"SUM({alias_q}) AS {alias_q}")
+
+    partial_frames: List[pd.DataFrame] = []
+    total_rows = 0
+    total_batches = len(batches)
+    for b_idx, batch in enumerate(batches, 1):
+        for use_union in (False, True):
+            try:
+                from_clause = _build_files_from_clause(batch, needs_join, union_by_name=use_union)
+                b_sql = (
+                    "SELECT " + ", ".join(batch_selects)
+                    + f"\n{from_clause}{where_clause}\nGROUP BY "
+                    + ", ".join(group_exprs)
+                )
+                b_df = con.execute(b_sql, params).df()
+                if not b_df.empty:
+                    total_rows += int(b_df["__batch_row_count__"].sum())
+                    partial_frames.append(b_df)
+                break
+            except Exception as exc:
+                if not use_union and _is_schema_mismatch_error(exc):
+                    continue
+                raise
+        if progress_callback:
+            progress_callback(b_idx, total_batches)
+
+    display_sql, display_params = build_pivot_sql(
+        file_list=file_list,
+        row_fields=row_fields,
+        col_field=col_field,
+        value_fields=norm_vals,
+        filters=filters,
+        custom_predicate=custom_predicate,
+        union_by_name=False,
+        config=config,
+    )
+
+    if not partial_frames:
+        empty_cols = list(dim_fields) + [v["alias"] for v in norm_vals]
+        return pd.DataFrame(columns=empty_cols), 0, time.perf_counter() - t0, display_sql, display_params, total_batches
+
+    combined = pd.concat(partial_frames, ignore_index=True)
+    con.register("_batch_partials", combined)
+    dim_idents = ", ".join(quote_ident(f) for f in dim_fields)
+    order_clause = "ORDER BY " + ", ".join(str(i + 1) for i in range(len(dim_fields)))
+    rollup_sql = (
+        f"SELECT {', '.join(final_selects)}\n"
+        f"FROM _batch_partials\n"
+        f"GROUP BY {dim_idents}\n"
+        f"{order_clause}"
+    )
+    final_df = con.execute(rollup_sql).df()
+    con.unregister("_batch_partials")
+    return final_df, total_rows, time.perf_counter() - t0, display_sql, display_params, total_batches
 
 
 # ----------------- CASCADING FILTER DISTINCT LOOKUPS (RULES #7 & #12) -----------------
@@ -590,21 +857,35 @@ def get_distinct_filter_values(
     limit = int(max_values or config.max_filter_distinct_values)
     needs_join = _needs_admin_join([target_field], [f for f in (active_filters or []) if f["field"].upper() != target_field.upper()])
     expr = _field_expr(target_field, config=config)
-    from_clause = _build_files_from_clause(file_list, needs_join)
     where_clause, params = _build_where_clause(
         filters=active_filters,
         exclude_field=target_field,
         custom_predicate=custom_predicate,
         config=config,
     )
-    sql = (
-        f"SELECT DISTINCT {expr} AS val\n"
-        f"{from_clause}{where_clause}\n"
-        f"ORDER BY 1\n"
-        f"LIMIT {limit}"
-    )
-    rows = con.execute(sql, params).fetchall()
-    return [str(r[0]) for r in rows]
+    batches = plan_file_batches(file_list, config=config)
+    seen: set[str] = set()
+    for batch in batches:
+        for use_union in (False, True):
+            try:
+                from_clause = _build_files_from_clause(batch, needs_join, union_by_name=use_union)
+                sql = (
+                    f"SELECT DISTINCT {expr} AS val\n"
+                    f"{from_clause}{where_clause}\n"
+                    f"ORDER BY 1\n"
+                    f"LIMIT {limit}"
+                )
+                rows = con.execute(sql, params).fetchall()
+                for r in rows:
+                    seen.add(str(r[0]))
+                break
+            except Exception as exc:
+                if not use_union and _is_schema_mismatch_error(exc):
+                    continue
+                raise
+        if len(seen) >= limit:
+            break
+    return sorted(seen)[:limit]
 
 
 # ----------------- QUERY EXECUTION -----------------

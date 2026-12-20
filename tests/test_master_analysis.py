@@ -203,3 +203,58 @@ def test_standalone_script_cli_end_to_end(sample_env):
     assert "[PARITY OK]" in proc.stdout
     assert list(out_dir.glob("master_pivot_summary_*.xlsx"))
     assert list(out_dir.glob("master_detail_list_*.csv"))
+
+
+def test_dynamic_resources_and_spill_settings(tmp_path: Path, monkeypatch):
+    from config import compute_dynamic_resources
+
+    monkeypatch.delenv("DUCKDB_THREADS", raising=False)
+    monkeypatch.delenv("DUCKDB_MEMORY_LIMIT", raising=False)
+    monkeypatch.delenv("DUCKDB_MAX_TEMP_SIZE", raising=False)
+
+    res = compute_dynamic_resources(temp_dir=str(tmp_path / "spill"))
+    assert res.total_ram_gib > 0
+    assert res.cpu_count >= 1
+    assert 1 <= res.duckdb_threads <= res.cpu_count
+    assert res.duckdb_memory_gib >= 0.5
+    assert res.duckdb_max_temp_size.endswith("GiB")
+    assert res.batch_target_mb >= 32.0
+
+    con = dpe.get_duckdb_connection(temp_dir=str(tmp_path / "spill"))
+    try:
+        s = dpe.get_active_duckdb_settings(con)
+        assert s["enable_external_file_cache"] == "false"
+        assert "spill" in s["temp_directory"].replace("\\", "/")
+        assert int(s["threads"]) == res.duckdb_threads
+    finally:
+        con.close()
+
+
+def test_batched_pivot_matches_single_pass_exact_parity(sample_env):
+    con, _data_dir, files, tmp = sample_env
+    vals = [
+        {"field": "ACCT_ID", "agg": "COUNT (Records)"},
+        {"field": "BILLED_AMOUNT", "agg": "SUM"},
+        {"field": "LOAD", "agg": "AVERAGE (Mean)"},
+        {"field": "LOAD", "agg": "MIN"},
+        {"field": "LOAD", "agg": "MAX"},
+    ]
+    # Single pass
+    sql, params = dpe.build_pivot_sql(files, row_fields=["DISCOM"], value_fields=vals)
+    single_df, _ = dpe.execute_pivot_query(con, sql, params)
+
+    # Forced multi-batch (tiny batch_target_mb so each file is a separate batch)
+    batch_cfg = AppConfig(cache_dir=str(tmp / "cache"))
+    object.__setattr__(batch_cfg, "duckdb_batch_target_mb", 0.0001)
+    batched_df, total_rows, _elapsed, _bsql, _bparams, n_batches = dpe.execute_pivot_batched(
+        con, files, row_fields=["DISCOM"], value_fields=vals, config=batch_cfg
+    )
+    assert n_batches == len(files)
+    assert total_rows == 5
+    pd.testing.assert_frame_equal(
+        single_df.sort_values("DISCOM").reset_index(drop=True),
+        batched_df.sort_values("DISCOM").reset_index(drop=True),
+        check_dtype=False,
+        rtol=1e-9,
+        atol=1e-9,
+    )

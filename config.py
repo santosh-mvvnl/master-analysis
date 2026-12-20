@@ -1,18 +1,25 @@
 r"""
-Central Configuration Module for UPPCL Master Billing Analytics (Rule #9).
+Central Configuration & Dynamic System Resource Sizing (Rule #9).
 
 All paths, thresholds, database settings, mapping sheet names, and DISCOM prefix
 rules are centralized here and can be overridden via environment variables or an
 optional JSON config file (`MASTER_ANALYSIS_CONFIG`).
+
+DuckDB memory limit, worker threads, temp spill cap, and file-batch target are
+computed dynamically from the host machine's actual RAM, CPU cores, and free
+disk space — never hard-coded to one computer's hardware.
 """
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 
 def _env_int(name: str, default: int) -> int:
@@ -30,13 +37,188 @@ def _env_str(name: str, default: str) -> str:
     return raw.strip() if raw and raw.strip() else default
 
 
-def _default_threads() -> int:
-    return max(1, os.cpu_count() or 4)
+def _detect_ram_bytes() -> Tuple[int, int]:
+    """
+    Returns `(total_bytes, available_bytes)` on Windows, Linux, or macOS.
+    Uses `psutil` when installed; otherwise falls back to OS stdlib APIs.
+    """
+    try:
+        import psutil  # type: ignore
+
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available)
+    except Exception:
+        pass
+
+    # Windows stdlib fallback via GlobalMemoryStatusEx
+    if sys.platform == "win32":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return int(stat.ullTotalPhys), int(stat.ullAvailPhys)
+        except Exception:
+            pass
+
+    # POSIX / Linux fallback via /proc/meminfo
+    if os.path.exists("/proc/meminfo"):
+        try:
+            info: Dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            total = info.get("MemTotal", 0)
+            avail = info.get("MemAvailable", info.get("MemFree", 0))
+            if total > 0:
+                return total, max(0, avail or int(total * 0.5))
+        except Exception:
+            pass
+
+    # POSIX sysconf fallback
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            avail_pages = os.sysconf("SC_AVPHYS_PAGES") if "SC_AVPHYS_PAGES" in os.sysconf_names else phys_pages // 2
+            total = int(page_size * phys_pages)
+            avail = int(page_size * avail_pages)
+            if total > 0:
+                return total, max(0, avail)
+        except Exception:
+            pass
+
+    # Conservative last-resort fallback if OS introspection is unavailable
+    fallback_total = 4 * 1024**3
+    return fallback_total, fallback_total // 2
+
+
+def _detect_free_disk_bytes(target_path: str) -> int:
+    """Returns free bytes on the volume hosting `target_path` (walks up to existing parent)."""
+    p = Path(target_path).resolve()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return int(shutil.disk_usage(p).free)
+    except OSError:
+        return 2 * 1024**3
+
+
+@dataclass(frozen=True)
+class SystemResources:
+    """Dynamically computed host-specific DuckDB execution budget."""
+
+    cpu_count: int
+    total_ram_gib: float
+    available_ram_gib: float
+    free_disk_gib: float
+    duckdb_threads: int
+    duckdb_memory_limit: str
+    duckdb_memory_gib: float
+    duckdb_max_temp_size: str
+    batch_target_mb: float
+    temp_directory: str
+
+
+def compute_dynamic_resources(
+    temp_dir: Optional[str] = None,
+    threads_override: Optional[int] = None,
+    memory_limit_override: Optional[str] = None,
+    max_temp_size_override: Optional[str] = None,
+) -> SystemResources:
+    """
+    Dynamically computes safe DuckDB limits for the current computer system:
+      - `memory_limit`: min(65% of currently available RAM, 50% of total RAM), floored at 512 MiB
+      - `threads`:      bounded by both CPU headroom (cores // 2) and RAM-per-thread (~0.75 GiB)
+      - `max_temp_size`: 50% of free disk space on the temp volume (floored at 1 GiB)
+      - `batch_target_mb`: target compressed CSV batch size scaled from allocated RAM budget
+    Any explicit env var (`DUCKDB_THREADS`, `DUCKDB_MEMORY_LIMIT`, `DUCKDB_MAX_TEMP_SIZE`)
+    or argument overrides the computed default.
+    """
+    cpu_count = max(1, os.cpu_count() or 2)
+    total_b, avail_b = _detect_ram_bytes()
+    total_gib = total_b / (1024**3)
+    avail_gib = avail_b / (1024**3)
+
+    resolved_temp = temp_dir or _env_str(
+        "DUCKDB_TEMP_DIR",
+        str(Path(__file__).resolve().parent / "cache" / "duckdb_tmp"),
+    )
+    free_disk_b = _detect_free_disk_bytes(resolved_temp)
+    free_disk_gib = free_disk_b / (1024**3)
+
+    # Dynamic RAM budget (leaves headroom for OS, Streamlit, browser, and Pandas results)
+    safe_mem_bytes = int(min(avail_b * 0.65, total_b * 0.50))
+    min_mem_bytes = 512 * 1024**2
+    safe_mem_bytes = max(min_mem_bytes, safe_mem_bytes)
+    safe_mem_gib = safe_mem_bytes / (1024**3)
+    safe_mem_mib = max(512, safe_mem_bytes // (1024**2))
+
+    # Format nicely in GiB/MiB for DuckDB
+    computed_mem_str = (
+        f"{safe_mem_gib:.1f}GiB" if safe_mem_gib >= 1.0 else f"{safe_mem_mib}MiB"
+    )
+    env_mem = os.getenv("DUCKDB_MEMORY_LIMIT")
+    final_mem_str = (
+        memory_limit_override
+        or (env_mem.strip() if env_mem and env_mem.strip() else computed_mem_str)
+    )
+
+    # Thread count scaled by both CPU count and memory-per-thread (~0.75 GiB per worker)
+    cpu_budget_threads = max(1, cpu_count // 2) if cpu_count > 1 else 1
+    mem_budget_threads = max(1, int(safe_mem_gib / 0.75))
+    computed_threads = max(1, min(cpu_count, cpu_budget_threads, mem_budget_threads))
+    env_threads = os.getenv("DUCKDB_THREADS")
+    if threads_override is not None and threads_override > 0:
+        final_threads = int(threads_override)
+    elif env_threads and env_threads.strip().isdigit() and int(env_threads.strip()) > 0:
+        final_threads = int(env_threads.strip())
+    else:
+        final_threads = computed_threads
+
+    # Temp spill cap: 50% of free disk space on temp volume (at least 1 GiB)
+    temp_cap_gib = max(1, int(free_disk_gib * 0.50))
+    computed_temp_str = f"{temp_cap_gib}GiB"
+    env_temp_cap = os.getenv("DUCKDB_MAX_TEMP_SIZE")
+    final_temp_cap = (
+        max_temp_size_override
+        or (env_temp_cap.strip() if env_temp_cap and env_temp_cap.strip() else computed_temp_str)
+    )
+
+    # Dynamic compressed CSV batch budget (~45 MB compressed per GiB allocated)
+    batch_target_mb = max(32.0, round(safe_mem_gib * 45.0, 1))
+
+    return SystemResources(
+        cpu_count=cpu_count,
+        total_ram_gib=round(total_gib, 2),
+        available_ram_gib=round(avail_gib, 2),
+        free_disk_gib=round(free_disk_gib, 1),
+        duckdb_threads=final_threads,
+        duckdb_memory_limit=final_mem_str,
+        duckdb_memory_gib=round(safe_mem_gib, 2),
+        duckdb_max_temp_size=final_temp_cap,
+        batch_target_mb=batch_target_mb,
+        temp_directory=resolved_temp,
+    )
 
 
 @dataclass(frozen=True)
 class AppConfig:
-    """Configuration container for paths, DuckDB tuning, and export thresholds."""
+    """Configuration container for paths, dynamic DuckDB tuning, and export thresholds."""
 
     base_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent)
     master_data_dir: str = field(
@@ -95,13 +277,15 @@ class AppConfig:
         default_factory=lambda: _env_str("BILLING_PERIOD_LABEL", "October 2026")
     )
 
-    # DuckDB settings (Rule #14)
-    duckdb_threads: int = field(
-        default_factory=lambda: _env_int("DUCKDB_THREADS", _default_threads())
+    # DuckDB settings — dynamically calculated unless explicitly overridden (Rule #9 & #14)
+    _initial_resources: SystemResources = field(
+        default_factory=compute_dynamic_resources, repr=False
     )
-    duckdb_memory_limit: str = field(
-        default_factory=lambda: _env_str("DUCKDB_MEMORY_LIMIT", "12GB")
-    )
+    duckdb_threads: int = field(init=False)
+    duckdb_memory_limit: str = field(init=False)
+    duckdb_temp_dir: str = field(init=False)
+    duckdb_max_temp_size: str = field(init=False)
+    duckdb_batch_target_mb: float = field(init=False)
     duckdb_cache_filename: str = field(
         default_factory=lambda: _env_str("DUCKDB_CACHE_FILE", "master_cache.duckdb")
     )
@@ -150,12 +334,21 @@ class AppConfig:
         }
     )
 
+    def __post_init__(self) -> None:
+        res = compute_dynamic_resources(temp_dir=str(Path(self.cache_dir) / "duckdb_tmp"))
+        object.__setattr__(self, "_initial_resources", res)
+        object.__setattr__(self, "duckdb_threads", res.duckdb_threads)
+        object.__setattr__(self, "duckdb_memory_limit", res.duckdb_memory_limit)
+        object.__setattr__(self, "duckdb_temp_dir", res.temp_directory)
+        object.__setattr__(self, "duckdb_max_temp_size", res.duckdb_max_temp_size)
+        object.__setattr__(self, "duckdb_batch_target_mb", res.batch_target_mb)
+
     @property
     def duckdb_cache_path(self) -> Path:
         return Path(self.cache_dir) / self.duckdb_cache_filename
 
 
-def load_config(config_path: str | None = None) -> AppConfig:
+def load_config(config_path: Optional[str] = None) -> AppConfig:
     """Loads AppConfig with optional JSON override file (via arg or MASTER_ANALYSIS_CONFIG)."""
     base = AppConfig()
     json_path = config_path or os.getenv("MASTER_ANALYSIS_CONFIG")
@@ -163,8 +356,23 @@ def load_config(config_path: str | None = None) -> AppConfig:
         return base
     with open(json_path, "r", encoding="utf-8") as fh:
         overrides = json.load(fh)
-    valid_fields = {f_name: overrides[f_name] for f_name in overrides if hasattr(base, f_name)}
-    return AppConfig(**{**base.__dict__, **valid_fields})
+    init_fields = {
+        k: v
+        for k, v in overrides.items()
+        if hasattr(base, k) and k not in {
+            "_initial_resources", "duckdb_threads", "duckdb_memory_limit",
+            "duckdb_temp_dir", "duckdb_max_temp_size", "duckdb_batch_target_mb",
+        }
+    }
+    defaults = {
+        k: v
+        for k, v in base.__dict__.items()
+        if k not in {
+            "_initial_resources", "duckdb_threads", "duckdb_memory_limit",
+            "duckdb_temp_dir", "duckdb_max_temp_size", "duckdb_batch_target_mb",
+        }
+    }
+    return AppConfig(**{**defaults, **init_fields})
 
 
 CONFIG = load_config()

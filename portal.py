@@ -27,19 +27,20 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from config import CONFIG
+from config import CONFIG, compute_dynamic_resources
 from duckdb_pivot_engine import (
     build_detail_sql,
     build_pivot_sql,
     compute_files_signature,
     configure_logging,
     count_matching_rows,
-    execute_pivot_query,
+    execute_pivot_batched,
     export_pivot_to_excel,
     export_query_to_csv_native,
     export_query_to_excel_streaming,
     format_in,
     format_metric_value,
+    get_active_duckdb_settings,
     get_distinct_filter_values,
     get_duckdb_connection,
     inline_sql_params,
@@ -323,10 +324,16 @@ def cached_distinct_values(
 
 catalog_df = load_catalog(CONFIG.master_data_dir, CONFIG.file_glob_pattern)
 
-if "duckdb_con" not in st.session_state:
+if "duckdb_con" not in st.session_state or st.session_state.get("duckdb_con_ver") != 2:
+    if "duckdb_con" in st.session_state:
+        try:
+            st.session_state["duckdb_con"].close()
+        except Exception:
+            pass
     con = get_duckdb_connection(db_path=":memory:")
     mapping_count = register_division_mapping(con, CONFIG.mapping_file_path, config=CONFIG)
     st.session_state["duckdb_con"] = con
+    st.session_state["duckdb_con_ver"] = 2
     st.session_state["mapping_count"] = mapping_count
 else:
     con = st.session_state["duckdb_con"]
@@ -596,7 +603,17 @@ with h_col2:
             f"({'auto-discovered' if schema_discovered else 'reference fallback'})"
         )
         st.caption(f"Mapped divisions: {format_in(mapping_count)}")
-        st.caption(f"DuckDB threads: {CONFIG.duckdb_threads} | Memory limit: {CONFIG.duckdb_memory_limit}")
+        _db_cfg = get_active_duckdb_settings(con)
+        _host_res = compute_dynamic_resources(temp_dir=CONFIG.duckdb_temp_dir)
+        st.caption(
+            f"Host detected: {_host_res.cpu_count} cores | "
+            f"{_host_res.available_ram_gib:.1f}/{_host_res.total_ram_gib:.1f} GiB RAM free | "
+            f"{_host_res.free_disk_gib:.1f} GiB disk free"
+        )
+        st.caption(
+            f"DuckDB dynamic budget: {_db_cfg.get('threads')} threads | "
+            f"{_db_cfg.get('memory_limit')} RAM | spill cap {_db_cfg.get('max_temp_directory_size')}"
+        )
         st.caption("Policy: Pure authentic portal data (Zero synthetic values)")
 
 if catalog_df.empty:
@@ -881,43 +898,44 @@ if run_pivot:
         st.error("Please select at least one Row field in the ROWS quadrant.")
         st.stop()
 
-    with st.spinner(f"Running DuckDB aggregation across {format_in(len(active_files))} file(s)..."):
-        try:
-            sql, params = build_pivot_sql(
-                file_list=active_files,
-                row_fields=selected_rows,
-                col_field=selected_col,
-                value_fields=configured_values,
-                filters=active_filters,
-                custom_predicate=custom_pred,
-                config=CONFIG,
-            )
-            raw_df, query_duration = execute_pivot_query(con, sql, params)
-            total_matching_rows = count_matching_rows(
-                con,
-                file_list=active_files,
-                filters=active_filters,
-                custom_predicate=custom_pred,
-                config=CONFIG,
-            )
-            st.session_state["latest_pivot_df"] = raw_df
-            st.session_state["latest_query_duration"] = query_duration
-            st.session_state["latest_sql"] = sql
-            st.session_state["latest_params"] = params
-            st.session_state["latest_query_sig"] = current_query_sig
-            st.session_state["latest_snapshot"] = {
-                "files": list(active_files),
-                "rows": list(selected_rows),
-                "col": selected_col,
-                "values": list(configured_values),
-                "filters": list(active_filters),
-                "custom_pred": custom_pred,
-                "total_matching_rows": total_matching_rows,
-            }
-        except Exception as exc:
-            logger.exception("DuckDB pivot query failed")
-            st.error(f"Error executing DuckDB query: {exc}")
-            st.stop()
+    progress_bar = st.progress(0.0, text=f"Preparing memory-safe DuckDB execution across {format_in(len(active_files))} file(s)...")
+    try:
+        def _on_batch_progress(done: int, total: int) -> None:
+            frac = min(1.0, done / max(1, total))
+            progress_bar.progress(frac, text=f"Processing batch {format_in(done)} / {format_in(total)}...")
+
+        raw_df, total_matching_rows, query_duration, sql, params, batch_count = execute_pivot_batched(
+            con=con,
+            file_list=active_files,
+            row_fields=selected_rows,
+            col_field=selected_col,
+            value_fields=configured_values,
+            filters=active_filters,
+            custom_predicate=custom_pred,
+            progress_callback=_on_batch_progress,
+            config=CONFIG,
+        )
+        progress_bar.empty()
+        st.session_state["latest_pivot_df"] = raw_df
+        st.session_state["latest_query_duration"] = query_duration
+        st.session_state["latest_sql"] = sql
+        st.session_state["latest_params"] = params
+        st.session_state["latest_query_sig"] = current_query_sig
+        st.session_state["latest_snapshot"] = {
+            "files": list(active_files),
+            "rows": list(selected_rows),
+            "col": selected_col,
+            "values": list(configured_values),
+            "filters": list(active_filters),
+            "custom_pred": custom_pred,
+            "total_matching_rows": total_matching_rows,
+            "batch_count": batch_count,
+        }
+    except Exception as exc:
+        progress_bar.empty()
+        logger.exception("DuckDB pivot query failed")
+        st.error(f"Error executing DuckDB query: {exc}")
+        st.stop()
 
 
 # ----------------- 6. RESULTS AREA (TABLE | CHART | DRILL-DOWN & EXPORT) -----------------

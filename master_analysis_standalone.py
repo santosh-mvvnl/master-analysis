@@ -428,18 +428,170 @@ def build_where(filters: Sequence[Dict[str, Any]], custom_where: Optional[str]) 
     params: List[Any] = []
     for f in filters:
         expr = field_expr(f["field"])
-        vals = f["value"]
-        if not vals:
-            clauses.append("1 = 0")
-            continue
-        ph = ", ".join("?" for _ in vals)
-        clauses.append(f"{expr} IN ({ph})")
-        params.extend(vals)
+        op = str(f.get("op", "IN")).upper()
+        val = f.get("value")
+        if op == "=":
+            clauses.append(f"{expr} = ?")
+            params.append(str(val))
+        elif op == "!=":
+            clauses.append(f"{expr} != ?")
+            params.append(str(val))
+        elif op in {"IN", "NOT IN"}:
+            vals = list(val) if isinstance(val, (list, tuple, set)) else [val]
+            if not vals:
+                if op == "IN":
+                    clauses.append("1 = 0")
+                continue
+            ph = ", ".join("?" for _ in vals)
+            clauses.append(f"{expr} {op} ({ph})")
+            params.extend(str(x) for x in vals)
+        elif op in {">=", "<=", ">", "<"}:
+            clauses.append(f"TRY_CAST({expr} AS DOUBLE) {op} ?")
+            params.append(float(val))
+        elif op == "LIKE":
+            clauses.append(f"{expr} ILIKE ?")
+            params.append(f"%{val}%")
+        elif op == "IS NULL":
+            clauses.append(f"{expr} = ?")
+            params.append(MISSING_LABEL)
+        elif op == "IS NOT NULL":
+            clauses.append(f"{expr} != ?")
+            params.append(MISSING_LABEL)
     if custom_where and custom_where.strip():
         if _FORBIDDEN_PRED_RE.search(custom_where):
             raise ValueError("Disallowed SQL keyword or terminator in --where predicate.")
         clauses.append(f"({custom_where.strip()})")
     return (f"\nWHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+# ----------------- SELF-CONTAINED NL -> SPEC PARSER (RULE #13.8 SYNC) -----------------
+_NL_SYNONYMS = {
+    "discoms": "DISCOM", "discom": "DISCOM", "zones": "ZONE_NAME", "zone": "ZONE_NAME",
+    "circles": "CIRCLE_NAME", "circle": "CIRCLE_NAME", "divisions": "DIVISION_NAME",
+    "division code": "DIV_CODE", "division": "DIVISION_NAME", "district": "DISTRICT",
+    "supply type": "SUPPLY_TYPE", "tariff": "SUPPLY_TYPE", "category": "SUPPLY_TYPE",
+    "load unit": "LOAD_UNIT", "load": "LOAD", "connection status": "CON_STATUS",
+    "status": "CON_STATUS", "operational flag": "OPR_FLG", "opr flg": "OPR_FLG",
+    "billing cycle": "BILL_CYC_CD", "bill cycle": "BILL_CYC_CD", "cycle": "BILL_CYC_CD",
+    "meter status": "METER_STATUS", "inf bill": "INF_BILL",
+    "consumers": "ACCT_ID", "consumer": "ACCT_ID", "accounts": "ACCT_ID", "records": "ACCT_ID",
+    "total billed amount": "BILLED_AMOUNT", "billed amount": "BILLED_AMOUNT", "billed": "BILLED_AMOUNT",
+    "current assessment": "CURRENT_ASSESSMENT", "assessment": "CURRENT_ASSESSMENT",
+    "paid amount": "TOTAL_PAY_AMT", "total paid": "TOTAL_PAY_AMT", "paid": "TOTAL_PAY_AMT",
+    "total outstanding": "TOTAL_OUTSTANDING", "outstanding": "TOTAL_OUTSTANDING", "dues": "TOTAL_OUTSTANDING",
+    "arrears": "ARREAR", "arrear": "ARREAR", "consumption": "CONSUMPTION_KWH",
+}
+
+
+def parse_nl_cli(prompt: str, available_fields: Sequence[str]) -> Tuple[List[str], Optional[str], List[Dict[str, str]], List[Dict[str, Any]], Optional[int]]:
+    """Self-contained deterministic NL parser mirroring `nl_query_builder.py`."""
+    avail_u = {c.upper(): c for c in available_fields}
+    pairs: Dict[str, str] = {}
+    for c in available_fields:
+        pairs[c.lower()] = c
+        pairs[c.lower().replace("_", " ")] = c
+    for k, v in _NL_SYNONYMS.items():
+        if v.upper() in avail_u:
+            pairs[k] = avail_u[v.upper()]
+    lookup = sorted(pairs.items(), key=lambda x: (-len(x[0]), x[0]))
+
+    def _match(text: str) -> Optional[str]:
+        t = text.strip(" ,.;:()\"'").lower()
+        for k, c in lookup:
+            if t == k:
+                return c
+        for k, c in lookup:
+            if re.search(rf"\b{re.escape(k)}\b", t):
+                return c
+        return None
+
+    def _find_all(text: str) -> List[str]:
+        low = text.lower()
+        occ: List[Tuple[int, int]] = []
+        hits: List[Tuple[int, str]] = []
+        for k, c in lookup:
+            for m in re.finditer(rf"(?<![a-z0-9_]){re.escape(k)}(?![a-z0-9_])", low):
+                if any(not (m.end() <= s or m.start() >= e) for s, e in occ):
+                    continue
+                occ.append(m.span())
+                hits.append((m.start(), c))
+        out: List[str] = []
+        for _p, c in sorted(hits):
+            if c not in out:
+                out.append(c)
+        return out
+
+    w = prompt.strip()
+    limit_n: Optional[int] = None
+    m_lim = re.search(r"\b(?:top|first|limit)\s+(\d+)\b", w, re.IGNORECASE)
+    if m_lim:
+        limit_n = max(1, int(m_lim.group(1)))
+        w = (w[: m_lim.start()] + " " + w[m_lim.end() :]).strip()
+
+    crit: List[str] = []
+    m_wh = re.search(r"\b(?:where|having)\b\s+(.+)$", w, re.IGNORECASE)
+    if m_wh:
+        crit.append(m_wh.group(1).strip())
+        w = w[: m_wh.start()].strip()
+
+    col_f: Optional[str] = None
+    m_col = re.search(r"\b(?:vs\.?|versus|across)\s+([a-zA-Z0-9_\s]+)$", w, re.IGNORECASE)
+    if m_col:
+        col_f = _match(m_col.group(1))
+        w = w[: m_col.start()].strip()
+
+    m_wise = re.search(r"^(.+?)[-\s]+wise\b", w, re.IGNORECASE)
+    if m_wise:
+        rz = re.sub(r"^(?:show|give|get|generate|list)\s+", "", m_wise.group(1), flags=re.IGNORECASE)
+        rows = _find_all(rz)
+        mz = w[m_wise.end() :].strip(" ,:-")
+    else:
+        rows, mz = [], w
+
+    vals: List[Dict[str, str]] = []
+    for idx, ch in enumerate(re.split(r"\s*(?:,|\band\b|&|\+)\s*", mz, flags=re.IGNORECASE)):
+        part = ch.strip(" ,.;:")
+        if not part:
+            continue
+        m_a = re.search(r"\b(distinct\s+count|count|total|sum|average|avg|min|max)\b(?:\s+of)?\s*(.*)$", part, re.IGNORECASE)
+        if m_a:
+            tok = m_a.group(1).upper()
+            agg = "COUNT DISTINCT" if "DISTINCT" in tok else ("COUNT" if "COUNT" in tok else ("AVG" if ("AVG" in tok or "AVERAGE" in tok) else tok.replace("TOTAL", "SUM")))
+            fc = _match(m_a.group(2)) or ("ACCT_ID" if "COUNT" in agg and "ACCT_ID" in avail_u else None)
+            if fc:
+                if agg in {"SUM", "AVG"} and fc not in NUMERIC_COLUMNS:
+                    agg = "COUNT"
+                lbl = make_label(fc, agg)
+                vals.append({"field": fc, "agg": agg, "label": lbl, "alias": make_alias(lbl, idx)})
+
+    if not rows:
+        rows = [next((c for c in ("DISCOM", "DIV_CODE") if c in avail_u), available_fields[0])]
+    if col_f in rows:
+        rows = [r for r in rows if r != col_f]
+    if not vals:
+        f0 = "ACCT_ID" if "ACCT_ID" in avail_u else available_fields[0]
+        lbl = make_label(f0, "COUNT")
+        vals = [{"field": f0, "agg": "COUNT", "label": lbl, "alias": make_alias(lbl, 0)}]
+
+    flts: List[Dict[str, Any]] = []
+    for ct in crit:
+        for cond in re.split(r"\s+and\s+", ct, flags=re.IGNORECASE):
+            c = cond.strip(" .,;")
+            m_num = re.match(r"^(.+?)\s*(>=|<=|!=|>|<)\s*(-?[\d.,]+)$", c)
+            if m_num:
+                fc = _match(m_num.group(1))
+                if fc:
+                    flts.append({"field": fc, "op": m_num.group(2), "value": float(m_num.group(3).replace(",", ""))})
+                    continue
+            m_eq = re.match(r"^(.+?)\s+(not\s+in|in|!=|=|is)\s+(.+)$", c, re.IGNORECASE)
+            if m_eq:
+                fc = _match(m_eq.group(1))
+                op_r = m_eq.group(2).upper()
+                vs = [x.strip(" '\"") for x in re.split(r"\s*(?:,|\bor\b)\s*", m_eq.group(3), flags=re.IGNORECASE) if x.strip(" '\"")]
+                if fc and vs:
+                    op = ("NOT IN" if len(vs) > 1 else "!=") if ("NOT" in op_r or op_r == "!=") else ("IN" if len(vs) > 1 else "=")
+                    flts.append({"field": fc, "op": op, "value": vs if "IN" in op else vs[0]})
+    return rows, col_f, vals, flts, limit_n
 
 
 def choose_export_format(row_count: int, col_count: int, requested: str) -> Tuple[str, Optional[str]]:
@@ -467,6 +619,7 @@ def export_summary_xlsx(
     val_specs: Sequence[Dict[str, str]],
     row_fields: Sequence[str],
     is_2d: bool,
+    detail_link_target: Optional[Path] = None,
 ) -> float:
     t0 = time.perf_counter()
     count_cols = {s["label"] for s in val_specs if "COUNT" in s["agg"].upper()}
@@ -538,6 +691,12 @@ def export_summary_xlsx(
     for col in ws.columns:
         max_len = max(len(str(c.value or "")) for c in col)
         ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(max_len + 4, 14), 48)
+    if detail_link_target is not None:
+        link_cell = ws.cell(row=gt_row, column=1)
+        link_cell.hyperlink = detail_link_target.resolve().as_uri()
+        link_cell.font = Font(name="Calibri", size=11, bold=True, color="1D4ED8", underline="single")
+        note_cell = ws.cell(row=2, column=1)
+        note_cell.value = f"{note_cell.value} | Click GRAND TOTAL to open Detail List: {detail_link_target.name}"
     ws.freeze_panes = "A5"
     wb.save(out_path)
     return time.perf_counter() - t0
@@ -723,6 +882,7 @@ def main() -> int:
     parser.add_argument("--values", default="ACCT_ID:COUNT,BILLED_AMOUNT:SUM", help="Metrics as FIELD:AGG,...")
     parser.add_argument("--filter", action="append", default=[], help="Repeatable filter FIELD=VAL1,VAL2")
     parser.add_argument("--where", default="", help="Optional read-only SQL WHERE predicate")
+    parser.add_argument("--ask", default="", help="Natural language criteria & result request (auto-generates SQL)")
     parser.add_argument("--format", default="auto", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format")
     parser.add_argument("--skip-list", action="store_true", help="Export summary file only")
     parser.add_argument("--threads", type=int, default=0, help="Override DuckDB threads (0 = dynamic)")
@@ -808,10 +968,19 @@ def main() -> int:
         )
     print(f"[INFO] Division mappings loaded: {format_in(mapped)}")
 
+    files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
+    ask_limit: Optional[int] = None
+    if args.ask.strip():
+        desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true) LIMIT 0").fetchall()]
+        avail_cols = list(dict.fromkeys(DERIVED_ADMIN_COLUMNS + desc_cols))
+        row_fields, col_field, val_specs, nl_filters, ask_limit = parse_nl_cli(args.ask, avail_cols)
+        filters = list(filters) + nl_filters
+        print(f"[NL] Prompt: {args.ask.strip()}")
+        print(f"[NL] Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
+
     used_fields = {f.upper() for f in row_fields + ([col_field] if col_field else [])}
     used_fields.update(f["field"].upper() for f in filters)
     needs_join = bool(used_fields & ADMIN_JOIN_FIELDS)
-    files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
     from_sql = f"FROM read_csv_auto({files_sql}, all_varchar=true) d"
     if needs_join:
         from_sql += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
@@ -844,35 +1013,19 @@ def main() -> int:
         f"SELECT {', '.join(select_parts)}\n{from_sql}{where_sql}\n"
         f"GROUP BY {', '.join(group_parts)}\n{order_sql}"
     )
+    if args.ask.strip():
+        print(f"[SQL]\n{inline_params(pivot_sql, params)}")
 
     t_q = time.perf_counter()
     raw_df = con.execute(pivot_sql, params).df()
+    if ask_limit and not raw_df.empty and val_specs[0]["alias"] in raw_df.columns:
+        raw_df = raw_df.sort_values(by=val_specs[0]["alias"], ascending=False).head(ask_limit)
     q_elapsed = time.perf_counter() - t_q
     expected_rows = int(con.execute(f"SELECT COUNT(*) {from_sql}{where_sql}", params).fetchone()[0])
     print(f"[INFO] Pivot query complete in {q_elapsed:.2f}s | Source rows: {format_in(expected_rows)} | Groups: {format_in(len(raw_df))}")
 
-    # Reshape & export Summary
-    if col_field and not raw_df.empty:
-        v0 = val_specs[0]
-        pt = pd.pivot_table(raw_df, index=row_fields, columns=col_field, values=v0["alias"], aggfunc="sum", fill_value=0)
-        pt.columns = [str(c) for c in pt.columns]
-        pt["Grand Total"] = pt.sum(axis=1)
-        summary_df = pt.reset_index()
-    else:
-        summary_df = raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs})
-
-    summary_path = out_dir / f"master_pivot_summary_{stamp}.xlsx"
-    s_elapsed = export_summary_xlsx(summary_df, summary_path, val_specs, row_fields, is_2d=bool(col_field))
-    print(f"[SUMMARY] Exported {format_in(len(summary_df))} group(s) -> {summary_path} ({s_elapsed:.2f}s)")
-
-    # Parity check against COUNT metric if present
-    for spec in val_specs:
-        if spec["agg"] == "COUNT" and spec["alias"] in raw_df.columns:
-            sum_cnt = int(round(float(raw_df[spec["alias"]].sum())))
-            status = "[PARITY OK]" if sum_cnt == expected_rows else "[PARITY MISMATCH]"
-            print(f"{status} Summary {spec['label']}={format_in(sum_cnt)} vs SQL COUNT(*)={format_in(expected_rows)}")
-
-    # Export Detailed List (tiered per Rule #13.9)
+    # Export Detailed List first so Summary .xlsx can embed a live clickable hyperlink
+    list_path: Optional[Path] = None
     if not args.skip_list:
         detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true) d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
         derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in DERIVED_ADMIN_COLUMNS)
@@ -896,6 +1049,29 @@ def main() -> int:
             f"[LIST] Exported {format_in(actual_rows)} row(s) x {col_count} cols -> {list_path} "
             f"({l_elapsed:.2f}s) | {status}"
         )
+
+    # Reshape & export Summary (with clickable hyperlink to Detail List)
+    if col_field and not raw_df.empty:
+        v0 = val_specs[0]
+        pt = pd.pivot_table(raw_df, index=row_fields, columns=col_field, values=v0["alias"], aggfunc="sum", fill_value=0)
+        pt.columns = [str(c) for c in pt.columns]
+        pt["Grand Total"] = pt.sum(axis=1)
+        summary_df = pt.reset_index()
+    else:
+        summary_df = raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs})
+
+    summary_path = out_dir / f"master_pivot_summary_{stamp}.xlsx"
+    s_elapsed = export_summary_xlsx(
+        summary_df, summary_path, val_specs, row_fields, is_2d=bool(col_field), detail_link_target=list_path
+    )
+    print(f"[SUMMARY] Exported {format_in(len(summary_df))} group(s) -> {summary_path} ({s_elapsed:.2f}s)")
+
+    # Parity check against COUNT metric if present
+    for spec in val_specs:
+        if spec["agg"] == "COUNT" and spec["alias"] in raw_df.columns and not ask_limit:
+            sum_cnt = int(round(float(raw_df[spec["alias"]].sum())))
+            status = "[PARITY OK]" if sum_cnt == expected_rows else "[PARITY MISMATCH]"
+            print(f"{status} Summary {spec['label']}={format_in(sum_cnt)} vs SQL COUNT(*)={format_in(expected_rows)}")
 
     con.close()
     print("[DONE] Standalone execution completed successfully.")

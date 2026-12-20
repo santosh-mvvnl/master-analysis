@@ -37,6 +37,12 @@ Opens at `http://localhost:8502`.
 # Default summary + tiered detailed list export into ./output
 python master_analysis_standalone.py --discom KESCO --limit-files 2
 
+# Natural Language -> Auto SQL -> Summary (.xlsx with hyperlink) + Detail List
+python master_analysis_standalone.py ^
+  --input "D:\Master Data\102026" ^
+  --ask "DISCOM and SUPPLY_TYPE wise count of consumers, total billed amount where load >= 5 and OPR_FLG is Y and billing cycle is MRI or HV" ^
+  --format auto
+
 # Custom Excel-style pivot + filters + format control
 python master_analysis_standalone.py ^
   --input "D:\Master Data\102026" ^
@@ -57,9 +63,11 @@ python -m pytest -v
 ---
 
 ## Project Structure
-- `config.py` — Centralized env-overridable configuration & export thresholds
+- `config.py` — Centralized env-overridable configuration, dynamic system resource sizing, NL synonyms & optional LLM settings
 - `master_schema.py` — Dynamic DuckDB schema discovery, taxonomy & config-driven division mapping
-- `duckdb_pivot_engine.py` — Parameterized DuckDB pivot/detail SQL, cascading distinct lookups, parity checks, Indian formatter & tiered export engine
-- `portal.py` — Streamlit enterprise UI with 2x2 Excel PivotTable Fields, Rule #7 AutoFilters, Chart, and Drill-Down Export
-- `master_analysis_standalone.py` — Self-contained, portable Windows CMD script
+- `duckdb_pivot_engine.py` — Parameterized DuckDB pivot/detail SQL, dynamic batching/spilling, cascading distinct lookups, parity checks, Indian formatter, tiered export engine & Rule #15 path pickers
+- `nl_query_builder.py` — Natural language → Pivot Spec / SQL translator (offline deterministic default + optional opt-in LLM endpoint sending schema only)
+- `download_server.py` — Localhost-bound (`127.0.0.1`) opaque-token download server streaming exact 1:1 parity detail lists on hyperlink click
+- `portal.py` — Streamlit enterprise UI with Rule #15 source gate, Natural Language Query panel, 2x2 Excel PivotTable Fields, Rule #7 AutoFilters, Chart, and clickable download hyperlinks
+- `master_analysis_standalone.py` — Self-contained, portable Windows CMD script with `--ask` NL support & embedded Excel hyperlinks
 - `tests/test_master_analysis.py` — Automated pytest validation suite

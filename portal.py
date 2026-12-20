@@ -28,6 +28,8 @@ import plotly.express as px
 import streamlit as st
 
 from config import CONFIG, compute_dynamic_resources
+from download_server import register_download_link
+from nl_query_builder import EXAMPLE_NL_PROMPTS, parse_natural_language
 from duckdb_pivot_engine import (
     build_detail_sql,
     build_pivot_sql,
@@ -283,6 +285,19 @@ button[kind="primary"]:hover { background-color: #1E40AF !important; }
     padding: 11px 16px;
     font-size: 14px;
     border-bottom: none;
+}
+a.tbl-link {
+    color: #1D4ED8 !important;
+    text-decoration: underline !important;
+    text-underline-offset: 2px;
+    font-weight: 600;
+}
+a.tbl-link:hover { color: #1E3A8A !important; }
+a.tbl-link-gt {
+    color: #0369A1 !important;
+    text-decoration: underline !important;
+    text-underline-offset: 2px;
+    font-weight: 700;
 }
 </style>
 """,
@@ -844,6 +859,369 @@ k3.metric("DISCOMs in scope", format_in(len(selected_discoms)))
 k4.metric("Compressed size", f"{format_in(total_size_gb, 2)} GB")
 
 
+# ----------------- REUSABLE HYPERLINKED PIVOT TABLE RENDERER (RULES #6 & #8) -----------------
+def _make_slice_link(
+    display_text: str,
+    file_list: Sequence[str],
+    base_filters: Sequence[Dict[str, Any]],
+    extra_filters: Sequence[Dict[str, Any]],
+    custom_predicate: str,
+    mapping_path: str,
+    requested_format: str,
+    stem: str,
+    is_gt: bool = False,
+) -> str:
+    url = register_download_link(
+        file_list=file_list,
+        filters=list(base_filters) + list(extra_filters),
+        custom_predicate=custom_predicate,
+        mapping_path=mapping_path,
+        requested_format=requested_format,
+        filename_stem=stem,
+    )
+    cls = "tbl-link-gt" if is_gt else "tbl-link"
+    return (
+        f'<a class="{cls}" href="{html.escape(url)}" target="_blank" '
+        f'title="Click to download exact matching detail records (1:1 parity)">'
+        f"{display_text}</a>"
+    )
+
+
+def render_linked_pivot_table(
+    pivot_matrix: pd.DataFrame,
+    gt_info: Optional[pd.DataFrame],
+    value_meta: Sequence[Dict[str, str]],
+    snap_rows: Sequence[str],
+    snap_col: Optional[str],
+    snap_files: Sequence[str],
+    snap_filters: Sequence[Dict[str, Any]],
+    snap_custom_pred: str,
+    mapping_path: str,
+    export_format: str = "auto",
+) -> None:
+    """Renders 1D or 2D pivot summary with clickable 1:1 download hyperlinks on every cell."""
+    meta_by_col = {m["col"]: m for m in value_meta}
+
+    if not snap_col:
+        header_th = [
+            f'<th class="num">{html.escape(meta_by_col[c]["label"])}</th>'
+            if c in meta_by_col
+            else f"<th>{html.escape(str(c))}</th>"
+            for c in pivot_matrix.columns
+        ]
+        body_rows: List[str] = []
+        for row_dict in pivot_matrix.to_dict(orient="records"):
+            row_filters = [{"field": r, "op": "=", "value": row_dict[r]} for r in snap_rows]
+            stem = "_".join(str(row_dict[r]) for r in snap_rows) or "row"
+            tds: List[str] = []
+            for c in pivot_matrix.columns:
+                val = row_dict[c]
+                if c in meta_by_col:
+                    disp = format_metric_value(val, meta_by_col[c]["agg"])
+                    linked = _make_slice_link(
+                        disp, snap_files, snap_filters, row_filters, snap_custom_pred, mapping_path, export_format, stem
+                    )
+                    tds.append(f'<td class="num">{linked}</td>')
+                else:
+                    disp = html.escape(str(val))
+                    linked = _make_slice_link(
+                        disp, snap_files, snap_filters, row_filters, snap_custom_pred, mapping_path, export_format, stem
+                    )
+                    tds.append(f"<td>{linked}</td>")
+            body_rows.append(f"<tr>{''.join(tds)}</tr>")
+
+        gt_tr = ""
+        if gt_info is not None and not gt_info.empty:
+            gt_tds: List[str] = []
+            for c in pivot_matrix.columns:
+                val = gt_info[c].iloc[0] if c in gt_info.columns else ""
+                if c in meta_by_col:
+                    disp = format_metric_value(val, meta_by_col[c]["agg"])
+                else:
+                    disp = f"<b>{html.escape(str(val))}</b>"
+                linked = _make_slice_link(
+                    disp, snap_files, snap_filters, [], snap_custom_pred, mapping_path, export_format, "GRAND_TOTAL", is_gt=True
+                )
+                gt_tds.append(f'<td class="num">{linked}</td>' if c in meta_by_col else f"<td>{linked}</td>")
+            gt_tr = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
+
+        render_html(
+            f"""
+            <div class="table-container">
+                <table class="custom-table">
+                    <thead><tr>{"".join(header_th)}</tr></thead>
+                    <tbody>{"".join(body_rows)}{gt_tr}</tbody>
+                </table>
+            </div>
+            """
+        )
+        return
+
+    # 2D cross-tab with clear multi-tier Excel headers & exact per-cell hyperlinks
+    col_headers = [c for c in pivot_matrix.columns if c not in snap_rows]
+    tier1 = [
+        f'<th colspan="{len(snap_rows)}">Row Labels ({html.escape(" / ".join(snap_rows))})</th>',
+        f'<th colspan="{len(col_headers)}" style="text-align:center;">Column Labels: {html.escape(snap_col)}</th>',
+    ]
+    tier2 = [f"<th>{html.escape(str(r))}</th>" for r in snap_rows] + [
+        f'<th class="num">{html.escape(str(c))}</th>' for c in col_headers
+    ]
+
+    def _col_slice_filter(col_header: str) -> List[Dict[str, Any]]:
+        token = str(col_header).split(" | ")[-1]
+        if token == "Grand Total":
+            return []
+        return [{"field": snap_col, "op": "=", "value": token}]
+
+    body_rows = []
+    for row_dict in pivot_matrix.to_dict(orient="records"):
+        row_filters = [{"field": r, "op": "=", "value": row_dict[r]} for r in snap_rows]
+        row_stem = "_".join(str(row_dict[r]) for r in snap_rows)
+        tds = []
+        for c in pivot_matrix.columns:
+            val = row_dict[c]
+            if c in meta_by_col:
+                col_flt = _col_slice_filter(c)
+                stem = f"{row_stem}_{c}"
+                disp = format_metric_value(val, meta_by_col[c]["agg"])
+                linked = _make_slice_link(
+                    disp, snap_files, snap_filters, row_filters + col_flt, snap_custom_pred, mapping_path, export_format, stem
+                )
+                tds.append(f'<td class="num">{linked}</td>')
+            else:
+                disp = html.escape(str(val))
+                linked = _make_slice_link(
+                    disp, snap_files, snap_filters, row_filters, snap_custom_pred, mapping_path, export_format, row_stem
+                )
+                tds.append(f"<td>{linked}</td>")
+        body_rows.append(f"<tr>{''.join(tds)}</tr>")
+
+    gt_tr = ""
+    if gt_info is not None and not gt_info.empty:
+        gt_tds = []
+        for c in pivot_matrix.columns:
+            val = gt_info[c].iloc[0] if c in gt_info.columns else ""
+            if c in meta_by_col:
+                col_flt = _col_slice_filter(c)
+                stem = f"GRAND_TOTAL_{c}"
+                disp = format_metric_value(val, meta_by_col[c]["agg"])
+                linked = _make_slice_link(
+                    disp, snap_files, snap_filters, col_flt, snap_custom_pred, mapping_path, export_format, stem, is_gt=True
+                )
+                gt_tds.append(f'<td class="num">{linked}</td>')
+            else:
+                disp = f"<b>{html.escape(str(val))}</b>"
+                linked = _make_slice_link(
+                    disp, snap_files, snap_filters, [], snap_custom_pred, mapping_path, export_format, "GRAND_TOTAL", is_gt=True
+                )
+                gt_tds.append(f"<td>{linked}</td>")
+        gt_tr = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
+
+    render_html(
+        f"""
+        <div class="table-container">
+            <table class="custom-table">
+                <thead>
+                    <tr class="tier1-header">{"".join(tier1)}</tr>
+                    <tr>{"".join(tier2)}</tr>
+                </thead>
+                <tbody>{"".join(body_rows)}{gt_tr}</tbody>
+            </table>
+        </div>
+        """
+    )
+
+
+# ----------------- 3A. NATURAL LANGUAGE -> AUTO SQL & HYPERLINKED SUMMARY -----------------
+with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", expanded=True):
+    st.caption(
+        "Describe your criteria and desired summary in plain English. DuckDB SQL is auto-generated "
+        "using authentic discovered columns, and every number in the summary becomes a clickable "
+        "hyperlink downloading the exact matching record list (1:1 parity)."
+    )
+    nl_ex_cols = st.columns([3.2, 1.2])
+    with nl_ex_cols[0]:
+        chosen_example = st.selectbox(
+            "Sample prompts (optional):",
+            options=["-- Pick an example or type your own below --"] + EXAMPLE_NL_PROMPTS,
+            index=0,
+            key="nl_example_select",
+            label_visibility="collapsed",
+        )
+    with nl_ex_cols[1]:
+        if st.button("Load Example", key="btn_load_nl_ex", use_container_width=True):
+            if chosen_example != "-- Pick an example or type your own below --":
+                st.session_state["nl_prompt_text"] = chosen_example
+                st.rerun()
+
+    nl_prompt = st.text_area(
+        "Criteria & Result Request:",
+        key="nl_prompt_text",
+        height=88,
+        placeholder=(
+            "e.g. DISCOM and SUPPLY_TYPE wise count of consumers, total billed amount and "
+            "total outstanding where load >= 5 and OPR_FLG is Y and billing cycle is MRI or HV"
+        ),
+    ).strip()
+
+    nl_act1, nl_act2, nl_act3 = st.columns([1.8, 1.1, 3.1])
+    with nl_act1:
+        run_nl = st.button("Generate SQL & Run Summary", key="btn_run_nl", type="primary", use_container_width=True)
+    with nl_act2:
+        nl_dl_fmt = st.selectbox(
+            "Link download format:",
+            options=["auto", "csv", "csv.gz", "xlsx"],
+            index=0,
+            key="nl_dl_fmt",
+            label_visibility="collapsed",
+            help="Format streamed when clicking any summary hyperlink (auto switches large lists to .csv).",
+        )
+    with nl_act3:
+        st.caption(
+            f"Parser mode: {'Optional LLM + offline fallback' if CONFIG.nl_llm_api_key else 'Offline deterministic (no API key needed)'}"
+        )
+
+    if run_nl:
+        if not nl_prompt:
+            st.warning("Please enter your criteria and result request in plain English.")
+        else:
+            nl_spec = parse_natural_language(nl_prompt, ALL_SELECTABLE_FIELDS, config=CONFIG)
+            nl_vals = normalize_value_specs(nl_spec.value_fields)
+            nl_prog = st.progress(0.0, text="Generating SQL and running DuckDB query...")
+            try:
+                def _on_nl_progress(done: int, total: int) -> None:
+                    nl_prog.progress(min(1.0, done / max(1, total)), text=f"Processing batch {format_in(done)} / {format_in(total)}...")
+
+                nl_df, nl_total_rows, nl_elapsed, nl_sql, nl_params, nl_batches = execute_pivot_batched(
+                    con=con,
+                    file_list=active_files,
+                    row_fields=nl_spec.row_fields,
+                    col_field=nl_spec.col_field,
+                    value_fields=nl_vals,
+                    filters=nl_spec.filters,
+                    custom_predicate=nl_spec.custom_predicate,
+                    progress_callback=_on_nl_progress,
+                    config=CONFIG,
+                )
+                nl_prog.empty()
+
+                if nl_spec.limit and not nl_df.empty:
+                    # Sort descending by first metric for "Top N" requests
+                    sort_col = nl_vals[0]["alias"]
+                    if sort_col in nl_df.columns:
+                        nl_df = nl_df.sort_values(by=sort_col, ascending=False).head(nl_spec.limit)
+
+                st.session_state["nl_result"] = {
+                    "spec": nl_spec,
+                    "values": nl_vals,
+                    "df": nl_df,
+                    "total_rows": nl_total_rows,
+                    "elapsed": nl_elapsed,
+                    "sql": nl_sql,
+                    "params": nl_params,
+                    "files": list(active_files),
+                    "mapping_path": active_mapping_path,
+                    "batches": nl_batches,
+                }
+            except Exception as exc:
+                nl_prog.empty()
+                logger.exception("Natural language query failed")
+                st.error(f"Could not execute generated query: {exc}")
+
+    if "nl_result" in st.session_state:
+        nlr = st.session_state["nl_result"]
+        nl_spec = nlr["spec"]
+        nl_vals = nlr["values"]
+        nl_df = nlr["df"]
+        nl_total_rows = nlr["total_rows"]
+        nl_elapsed = nlr["elapsed"]
+        nl_sql = nlr["sql"]
+        nl_params = nlr["params"]
+        nl_files = nlr["files"]
+        nl_map_path = nlr["mapping_path"]
+
+        if nl_spec.notes:
+            st.caption(f"**Parsed ({nl_spec.parser_used}):** " + " | ".join(nl_spec.notes))
+        for w in nl_spec.warnings:
+            st.warning(w)
+
+        with st.expander("Auto-Generated DuckDB SQL Query", expanded=False):
+            st.code(inline_sql_params(nl_sql, nl_params), language="sql")
+
+        nk1, nk2, nk3, nk4 = st.columns(4)
+        nk1.metric("Runtime", f"{nl_elapsed:.2f} s")
+        nk2.metric("Matching records", format_in(nl_total_rows))
+        nk3.metric("Summary groups", format_in(len(nl_df)))
+        nk4.metric("Files scanned", f"{format_in(len(nl_files))} / {format_in(len(catalog_df))}")
+
+        nl_matrix, nl_gt, nl_meta = reshape_to_pivot_matrix(
+            nl_df,
+            row_fields=nl_spec.row_fields,
+            col_field=nl_spec.col_field,
+            value_fields=nl_vals,
+            show_grand_total=True,
+        )
+        if nl_matrix.empty:
+            st.info("No records match the specified natural-language criteria.")
+        else:
+            st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
+            render_linked_pivot_table(
+                pivot_matrix=nl_matrix,
+                gt_info=nl_gt,
+                value_meta=nl_meta,
+                snap_rows=nl_spec.row_fields,
+                snap_col=nl_spec.col_field,
+                snap_files=nl_files,
+                snap_filters=nl_spec.filters,
+                snap_custom_pred=nl_spec.custom_predicate,
+                mapping_path=nl_map_path,
+                export_format=nl_dl_fmt,
+            )
+
+            # Parity badge
+            nl_cnt_specs = [v for v in nl_vals if is_count_metric(v["agg"]) and "DISTINCT" not in v["agg"].upper()]
+            if nl_cnt_specs and nl_cnt_specs[0]["alias"] in nl_df.columns and not nl_spec.limit:
+                nl_sum_cnt = int(round(float(nl_df[nl_cnt_specs[0]["alias"]].sum())))
+                ok_p, msg_p = verify_count_parity(nl_total_rows, nl_sum_cnt, label="NL Summary vs Source")
+                render_html(f'<span class="{"parity-badge-ok" if ok_p else "parity-badge-warn"}">{html.escape(msg_p)}</span>')
+
+            # Export NL summary workbook
+            nl_exp1, nl_exp2 = st.columns(2)
+            with nl_exp1:
+                nl_xdf = nl_matrix.copy()
+                if not nl_spec.col_field:
+                    nl_xdf = nl_xdf.rename(columns={m["col"]: m["label"] for m in nl_meta})
+                    nl_gt_x = nl_gt.rename(columns={m["col"]: m["label"] for m in nl_meta}) if nl_gt is not None else None
+                    nl_meta_x = [{**m, "col": m["label"]} for m in nl_meta]
+                else:
+                    nl_gt_x, nl_meta_x = nl_gt, nl_meta
+                nl_buf = io.BytesIO()
+                export_pivot_to_excel(
+                    pivot_df=nl_xdf,
+                    output_path=nl_buf,
+                    title=f"UPPCL NL Query Summary — {nl_spec.raw_prompt[:60]}",
+                    row_fields=nl_spec.row_fields,
+                    gt_df=nl_gt_x,
+                    value_meta=nl_meta_x,
+                    config=CONFIG,
+                )
+                st.download_button(
+                    "Download NL Summary Excel (.xlsx)",
+                    data=nl_buf.getvalue(),
+                    file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+            with nl_exp2:
+                st.download_button(
+                    "Download NL Summary CSV (.csv)",
+                    data=nl_xdf.to_csv(index=False).encode("utf-8"),
+                    file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
+
 # ----------------- 3. EXCEL 2x2 PIVOTTABLE FIELDS -----------------
 st.markdown("### PivotTable Fields")
 
@@ -1144,91 +1522,19 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
 
         if pivot_matrix.empty:
             st.info("No records match the active filters.")
-        elif not snap_col:
-            header_th = []
-            for col in pivot_matrix.columns:
-                if col in meta_by_col:
-                    header_th.append(f'<th class="num">{html.escape(meta_by_col[col]["label"])}</th>')
-                else:
-                    header_th.append(f"<th>{html.escape(str(col))}</th>")
-
-            body_rows = []
-            for row_dict in pivot_matrix.to_dict(orient="records"):
-                tds = []
-                for col in pivot_matrix.columns:
-                    val = row_dict[col]
-                    if col in meta_by_col:
-                        tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
-                    else:
-                        tds.append(f"<td>{html.escape(str(val))}</td>")
-                body_rows.append(f"<tr>{''.join(tds)}</tr>")
-
-            gt_tr = ""
-            if gt_info is not None and not gt_info.empty:
-                gt_tds = []
-                for col in pivot_matrix.columns:
-                    val = gt_info[col].iloc[0] if col in gt_info.columns else ""
-                    if col in meta_by_col:
-                        gt_tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
-                    else:
-                        gt_tds.append(f"<td><b>{html.escape(str(val))}</b></td>")
-                gt_tr = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
-
-            render_html(
-                f"""
-                <div class="table-container">
-                    <table class="custom-table">
-                        <thead><tr>{"".join(header_th)}</tr></thead>
-                        <tbody>{"".join(body_rows)}{gt_tr}</tbody>
-                    </table>
-                </div>
-                """
-            )
         else:
-            # 2D cross-tab with clear multi-tier Excel headers
-            col_headers = [c for c in pivot_matrix.columns if c not in snap_rows]
-            tier1 = [
-                f'<th colspan="{len(snap_rows)}">Row Labels ({html.escape(" / ".join(snap_rows))})</th>',
-                f'<th colspan="{len(col_headers)}" style="text-align:center;">Column Labels: {html.escape(snap_col)}</th>',
-            ]
-            tier2 = [f"<th>{html.escape(str(r))}</th>" for r in snap_rows] + [
-                f'<th class="num">{html.escape(str(c))}</th>' for c in col_headers
-            ]
-
-            body_rows = []
-            for row_dict in pivot_matrix.to_dict(orient="records"):
-                tds = []
-                for col in pivot_matrix.columns:
-                    val = row_dict[col]
-                    if col in meta_by_col:
-                        tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
-                    else:
-                        tds.append(f"<td>{html.escape(str(val))}</td>")
-                body_rows.append(f"<tr>{''.join(tds)}</tr>")
-
-            gt_tr = ""
-            if gt_info is not None and not gt_info.empty:
-                gt_tds = []
-                for col in pivot_matrix.columns:
-                    val = gt_info[col].iloc[0] if col in gt_info.columns else ""
-                    if col in meta_by_col:
-                        gt_tds.append(f'<td class="num">{format_metric_value(val, meta_by_col[col]["agg"])}</td>')
-                    else:
-                        gt_tds.append(f"<td><b>{html.escape(str(val))}</b></td>")
-                gt_tr = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
-
-            render_html(
-                f"""
-                <div class="table-container">
-                    <table class="custom-table">
-                        <thead>
-                            <tr class="tier1-header">{"".join(tier1)}</tr>
-                            <tr>{"".join(tier2)}</tr>
-                        </thead>
-                        <tbody>{"".join(body_rows)}{gt_tr}</tbody>
-                    </table>
-                </div>
-                """
+            st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
+            render_linked_pivot_table(
+                pivot_matrix=pivot_matrix,
+                gt_info=gt_info,
+                value_meta=value_meta,
+                snap_rows=snap_rows,
+                snap_col=snap_col,
+                snap_files=snap_files,
+                snap_filters=snap_filters,
+                snap_custom_pred=snap_custom_pred,
+                mapping_path=active_mapping_path,
+                export_format="auto",
             )
 
         # Quick 1:1 count parity notice for COUNT metrics

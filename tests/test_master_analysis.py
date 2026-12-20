@@ -360,3 +360,98 @@ def test_rule15_standalone_explicit_cli_no_mapping(sample_env):
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "Skipped (raw columns only)" in proc.stdout
     assert "[PARITY OK]" in proc.stdout
+
+
+def test_nl_query_builder_parses_criteria_and_metrics():
+    from nl_query_builder import parse_natural_language
+
+    avail = [
+        "DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME", "ACCT_ID",
+        "SUPPLY_TYPE", "LOAD", "LOAD_UNIT", "OPR_FLG", "BILL_CYC_CD",
+        "CON_STATUS", "BILLED_AMOUNT", "TOTAL_OUTSTANDING", "ARREAR", "METER_STATUS",
+    ]
+    spec = parse_natural_language(
+        "DISCOM and SUPPLY_TYPE wise count of consumers, total billed amount and total outstanding "
+        "where load >= 5 and OPR_FLG is Y and billing cycle is MRI or HV",
+        avail,
+        use_llm_if_configured=False,
+    )
+    assert spec.row_fields == ["DISCOM", "SUPPLY_TYPE"]
+    assert spec.col_field is None
+    assert len(spec.value_fields) == 3
+    assert any(f["field"] == "LOAD" and f["op"] == ">=" and f["value"] == 5.0 for f in spec.filters)
+    assert any(f["field"] == "OPR_FLG" and f["op"] == "=" and f["value"] == "Y" for f in spec.filters)
+    assert any(f["field"] == "BILL_CYC_CD" and f["op"] == "IN" and set(f["value"]) == {"MRI", "HV"} for f in spec.filters)
+
+    spec2 = parse_natural_language(
+        "Top 10 divisions by distinct account count and avg load vs LOAD_UNIT "
+        "where load between 5 and 50 and meter status is blank and mysteryphrase",
+        avail,
+        use_llm_if_configured=False,
+    )
+    assert spec2.limit == 10
+    assert spec2.col_field == "LOAD_UNIT"
+    assert any("DISTINCT" in v["agg"].upper() for v in spec2.value_fields)
+    assert any(f["field"] == "LOAD" and f["op"] == ">=" and f["value"] == 5.0 for f in spec2.filters)
+    assert any(f["field"] == "LOAD" and f["op"] == "<=" and f["value"] == 50.0 for f in spec2.filters)
+    assert any(f["field"] == "METER_STATUS" and f["op"] == "IS NULL" for f in spec2.filters)
+    assert any("mysteryphrase" in w for w in spec2.warnings)
+
+
+def test_download_server_streams_exact_parity_csv(sample_env):
+    import urllib.error
+    import urllib.request
+    from download_server import register_download_link
+
+    _con, _data_dir, files, _tmp = sample_env
+    url = register_download_link(
+        file_list=files,
+        filters=[{"field": "OPR_FLG", "op": "=", "value": "Y"}, {"field": "BILL_CYC_CD", "op": "IN", "value": ["MRI", "HV"]}],
+        requested_format="csv",
+        filename_stem="test_slice",
+    )
+    with urllib.request.urlopen(url, timeout=15) as resp:
+        assert resp.status == 200
+        assert resp.headers.get("X-Parity-Status") == "OK"
+        row_cnt = int(resp.headers.get("X-Row-Count"))
+        body = resp.read().decode("utf-8")
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    assert row_cnt == 4
+    assert len(lines) - 1 == 4  # exact 1:1 row parity excluding header
+
+    # Invalid token returns 404 cleanly
+    bad_url = url.rsplit("/", 1)[0] + "/nonexistenttoken"
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        urllib.request.urlopen(bad_url, timeout=5)
+    assert exc_info.value.code == 404
+
+
+def test_standalone_ask_nl_end_to_end_with_excel_hyperlink(sample_env):
+    _con, data_dir, _files, tmp = sample_env
+    script = PROJECT_ROOT / "master_analysis_standalone.py"
+    out_dir = tmp / "nl_cli_out"
+    proc = subprocess.run(
+        [
+            sys.executable, str(script),
+            "--input", str(data_dir),
+            "--no-mapping",
+            "--output", str(out_dir),
+            "--ask", "DISCOM and SUPPLY_TYPE wise count of consumers and total billed amount where OPR_FLG is Y",
+            "--format", "csv",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "[SQL]" in proc.stdout
+    assert "[PARITY OK]" in proc.stdout
+    summaries = list(out_dir.glob("master_pivot_summary_*.xlsx"))
+    lists = list(out_dir.glob("master_detail_list_*.csv"))
+    assert summaries and lists
+
+    wb = openpyxl.load_workbook(summaries[0])
+    ws = wb.active
+    has_link = any(cell.hyperlink is not None for row in ws.iter_rows() for cell in row)
+    wb.close()
+    assert has_link is True

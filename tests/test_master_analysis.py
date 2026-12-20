@@ -407,11 +407,12 @@ def test_download_server_streams_exact_parity_csv(sample_env):
     url = register_download_link(
         file_list=files,
         filters=[{"field": "OPR_FLG", "op": "=", "value": "Y"}, {"field": "BILL_CYC_CD", "op": "IN", "value": ["MRI", "HV"]}],
-        requested_format="csv",
         filename_stem="test_slice",
     )
     with urllib.request.urlopen(url, timeout=15) as resp:
         assert resp.status == 200
+        assert (resp.headers.get("Content-Type") or "").startswith("text/csv")
+        assert (resp.headers.get("Content-Disposition") or "").endswith('_consumers.csv"')
         assert resp.headers.get("X-Parity-Status") == "OK"
         row_cnt = int(resp.headers.get("X-Row-Count"))
         body = resp.read().decode("utf-8")
@@ -437,7 +438,6 @@ def test_standalone_ask_nl_end_to_end_with_excel_hyperlink(sample_env):
             "--no-mapping",
             "--output", str(out_dir),
             "--ask", "DISCOM and SUPPLY_TYPE wise count of consumers and total billed amount where OPR_FLG is Y",
-            "--format", "csv",
         ],
         capture_output=True,
         text=True,

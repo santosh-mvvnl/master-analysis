@@ -896,7 +896,7 @@ def _make_slice_link(
     cls = "tbl-link-gt" if is_gt else "tbl-link"
     return (
         f'<a class="{cls}" href="{html.escape(url)}" target="_blank" '
-        f'title="Click to download exact matching detail records (1:1 parity)">'
+        f'title="Click to download consumer-wise CSV list (1:1 parity)">'
         f"{display_text}</a>"
     )
 
@@ -911,7 +911,7 @@ def render_linked_pivot_table(
     snap_filters: Sequence[Dict[str, Any]],
     snap_custom_pred: str,
     mapping_path: str,
-    export_format: str = "auto",
+    export_format: str = "csv",
 ) -> None:
     """Renders 1D or 2D pivot summary with clickable 1:1 download hyperlinks on every cell."""
     meta_by_col = {m["col"]: m for m in value_meta}
@@ -1123,11 +1123,11 @@ with st.container(border=True):
     with nl_act2:
         nl_dl_fmt = st.selectbox(
             "Link download format:",
-            options=["auto", "csv", "csv.gz", "xlsx"],
+            options=["csv", "csv.gz", "xlsx", "auto"],
             index=0,
             key="nl_dl_fmt",
             label_visibility="collapsed",
-            help="Format streamed when clicking any summary hyperlink (auto switches large lists to .csv).",
+            help="Format streamed when clicking any summary hyperlink (defaults to consumer-wise .csv list via DuckDB COPY).",
         )
     with nl_act3:
         st.caption(
@@ -1294,7 +1294,7 @@ with st.container(border=True):
             else:
                 # Rename direct edited SQL columns cleanly if aliases differ
                 if nlr.get("mode") == "edited_sql":
-                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
+                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its consumer-wise `.csv` list.")
                     raw_col_names = list(nl_df.columns)
                     for idx_m, m_info in enumerate(nl_vals):
                         if m_info["alias"] not in nl_df.columns and (len(nl_spec.row_fields) + idx_m) < len(raw_col_names):
@@ -1307,7 +1307,7 @@ with st.container(border=True):
                         show_grand_total=True,
                     )
                 else:
-                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
+                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its consumer-wise `.csv` list.")
 
                 render_linked_pivot_table(
                     pivot_matrix=nl_matrix,
@@ -1686,7 +1686,7 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
         if pivot_matrix.empty:
             st.info("No records match the active filters.")
         else:
-            st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
+            st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its consumer-wise `.csv` list.")
             render_linked_pivot_table(
                 pivot_matrix=pivot_matrix,
                 gt_info=gt_info,
@@ -1697,7 +1697,7 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
                 snap_filters=snap_filters,
                 snap_custom_pred=snap_custom_pred,
                 mapping_path=active_mapping_path,
-                export_format="auto",
+                export_format="csv",
             )
 
         # Quick 1:1 count parity notice for COUNT metrics

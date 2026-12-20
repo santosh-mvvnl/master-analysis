@@ -900,7 +900,7 @@ def main() -> int:
     parser.add_argument("--filter", action="append", default=[], help="Repeatable filter FIELD=VAL1,VAL2")
     parser.add_argument("--where", default="", help="Optional read-only SQL WHERE predicate")
     parser.add_argument("--ask", default="", help="Natural language criteria & result request (auto-generates SQL)")
-    parser.add_argument("--format", default="auto", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format")
+    parser.add_argument("--format", default="csv", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format (default: consumer-wise csv)")
     parser.add_argument("--skip-list", action="store_true", help="Export summary file only")
     parser.add_argument("--threads", type=int, default=0, help="Override DuckDB threads (0 = dynamic)")
     parser.add_argument("--memory-limit", default="", help="Override DuckDB memory limit (empty = dynamic)")

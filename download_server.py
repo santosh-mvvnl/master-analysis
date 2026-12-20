@@ -131,7 +131,7 @@ class _DownloadHandler(BaseHTTPRequestHandler):
                 mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
             parity_ok, parity_msg = verify_count_parity(expected_cnt, actual_cnt, label=filename_stem)
-            dl_name = f"{_safe_filename(filename_stem)}_{actual_cnt}_rows.{resolved_fmt}"
+            dl_name = f"{_safe_filename(filename_stem)}_{actual_cnt}_consumers.{resolved_fmt}"
             file_size = tmp_path.stat().st_size
 
             self.send_response(200)
@@ -189,7 +189,7 @@ def register_download_link(
     filters: Sequence[Dict[str, Any]],
     custom_predicate: str = "",
     mapping_path: str = "",
-    requested_format: str = "auto",
+    requested_format: str = "csv",
     filename_stem: str = "uppcl_detail_list",
 ) -> str:
     """Registers an immutable filter slice and returns its clickable `http://127.0.0.1:<port>/download/<token>` URL."""
@@ -200,7 +200,7 @@ def register_download_link(
         "filters": list(filters),
         "custom_predicate": str(custom_predicate or ""),
         "mapping_path": str(mapping_path or ""),
-        "requested_format": str(requested_format or "auto"),
+        "requested_format": str(requested_format or "csv"),
         "filename_stem": _safe_filename(filename_stem),
     }
     with _REGISTRY_LOCK:

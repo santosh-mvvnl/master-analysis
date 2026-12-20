@@ -30,10 +30,10 @@ import streamlit as st
 from config import CONFIG, compute_dynamic_resources
 from download_server import register_download_link
 from nl_query_builder import (
-    EXAMPLE_NL_PROMPTS,
+    EXAMPLE_NL_STRUCTURED,
     format_editable_sql,
-    parse_natural_language,
     parse_sql_to_pivot_spec,
+    parse_structured_nl_inputs,
     suggest_sql_corrections,
 )
 from duckdb_pivot_engine import (
@@ -1110,6 +1110,12 @@ def _apply_pending_pivot_sync() -> None:
 def _apply_pending_sql_text() -> None:
     if "pending_nl_sql_editor" in st.session_state:
         st.session_state["nl_sql_editor"] = st.session_state.pop("pending_nl_sql_editor")
+    if "pending_nl_example" in st.session_state:
+        ex_item = st.session_state.pop("pending_nl_example")
+        st.session_state["nl_rows_text"] = ex_item["rows"]
+        st.session_state["nl_cols_text"] = ex_item["cols"]
+        st.session_state["nl_values_text"] = ex_item["values"]
+        st.session_state["nl_filters_text"] = ex_item["filters"]
 
 
 _apply_pending_sql_text()
@@ -1117,15 +1123,16 @@ _apply_pending_sql_text()
 with st.container(border=True):
     st.markdown("#### Natural Language Query -> Editable DuckDB SQL")
     st.caption(
-        "Describe your criteria and desired summary in plain English. DuckDB SQL is auto-generated "
+        "Enter **Rows**, **Columns**, **Values**, and **Filters** in plain English. DuckDB SQL is auto-generated "
         "below in an **editable editor with suggestive corrections**, automatically populates the "
-        "2x2 Excel PivotTable quadrants, and renders clickable 1:1 parity download hyperlinks."
+        "2x2 Excel PivotTable quadrants, and renders clickable consumer-wise `.csv` download hyperlinks."
     )
     nl_ex_cols = st.columns([3.2, 1.2])
+    ex_labels = [e["label"] for e in EXAMPLE_NL_STRUCTURED]
     with nl_ex_cols[0]:
         chosen_example = st.selectbox(
-            "Sample prompts (optional):",
-            options=["-- Pick an example or type your own below --"] + EXAMPLE_NL_PROMPTS,
+            "Sample presets (optional):",
+            options=["-- Pick an example or type your own below --"] + ex_labels,
             index=0,
             key="nl_example_select",
             label_visibility="collapsed",
@@ -1133,18 +1140,38 @@ with st.container(border=True):
     with nl_ex_cols[1]:
         if st.button("Load Example", key="btn_load_nl_ex", use_container_width=True):
             if chosen_example != "-- Pick an example or type your own below --":
-                st.session_state["nl_prompt_text"] = chosen_example
-                st.rerun()
+                ex_match = next((e for e in EXAMPLE_NL_STRUCTURED if e["label"] == chosen_example), None)
+                if ex_match:
+                    st.session_state["pending_nl_example"] = ex_match
+                    st.rerun()
 
-    nl_prompt = st.text_area(
-        "Criteria & Result Request:",
-        key="nl_prompt_text",
-        height=76,
-        placeholder=(
-            "e.g. DISCOM and SUPPLY_TYPE wise count of consumers, total billed amount and "
-            "total outstanding where load >= 5 and OPR_FLG is Y and billing cycle is MRI or HV"
-        ),
-    ).strip()
+    nl_g1, nl_g2 = st.columns(2)
+    with nl_g1:
+        nl_rows_text = st.text_input(
+            "Rows (natural language):",
+            key="nl_rows_text",
+            placeholder="e.g. DISCOM, SUPPLY_TYPE  or  division",
+        ).strip()
+    with nl_g2:
+        nl_cols_text = st.text_input(
+            "Columns (optional cross-tab):",
+            key="nl_cols_text",
+            placeholder="e.g. CON_STATUS  or  LOAD_UNIT  (leave blank for none)",
+        ).strip()
+
+    nl_g3, nl_g4 = st.columns(2)
+    with nl_g3:
+        nl_values_text = st.text_input(
+            "Values (metrics):",
+            key="nl_values_text",
+            placeholder="e.g. count of consumers, total billed amount, total outstanding",
+        ).strip()
+    with nl_g4:
+        nl_filters_text = st.text_input(
+            "Filters (optional criteria):",
+            key="nl_filters_text",
+            placeholder="e.g. load kw >= 5 and OPR_FLG is Y and billing cycle is MRI or HV",
+        ).strip()
 
     nl_act1, nl_act2, nl_act3 = st.columns([1.9, 1.1, 3.0])
     with nl_act1:
@@ -1164,10 +1191,17 @@ with st.container(border=True):
         )
 
     if run_nl:
-        if not nl_prompt:
-            st.warning("Please enter your criteria and result request in plain English.")
+        if not any([nl_rows_text, nl_cols_text, nl_values_text, nl_filters_text]):
+            st.warning("Please fill at least Rows or Values (e.g. Rows: DISCOM, Values: count of consumers).")
         else:
-            nl_spec = parse_natural_language(nl_prompt, ALL_SELECTABLE_FIELDS, config=CONFIG)
+            nl_spec = parse_structured_nl_inputs(
+                rows_text=nl_rows_text,
+                cols_text=nl_cols_text,
+                values_text=nl_values_text,
+                filters_text=nl_filters_text,
+                available_fields=ALL_SELECTABLE_FIELDS,
+                config=CONFIG,
+            )
             nl_vals = normalize_value_specs(nl_spec.value_fields)
             editable_sql = format_editable_sql(nl_spec, table_name="master_data")
             st.session_state["pending_nl_sql_editor"] = editable_sql

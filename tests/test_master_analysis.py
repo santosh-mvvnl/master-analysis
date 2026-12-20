@@ -684,50 +684,82 @@ def test_parse_sql_notes_flat_strings_and_single_pass_download(sample_env):
     assert len([ln for ln in body_zero.splitlines() if ln.strip()]) - 1 == 0
 
 
+def test_parse_structured_nl_inputs():
+    from nl_query_builder import parse_structured_nl_inputs
+
+    avail = ["DISCOM", "SUPPLY_TYPE", "CON_STATUS", "ACCT_ID", "BILLED_AMOUNT", "TOTAL_OUTSTANDING", "LOAD_KW", "OPR_FLG", "BILL_CYC_CD"]
+    spec = parse_structured_nl_inputs(
+        rows_text="DISCOM, SUPPLY_TYPE",
+        cols_text="CON_STATUS",
+        values_text="count of consumers, total billed amount",
+        filters_text="load kw >= 5 and OPR_FLG is Y and billing cycle is MRI or HV",
+        available_fields=avail,
+    )
+    assert spec.row_fields == ["DISCOM", "SUPPLY_TYPE"]
+    assert spec.col_field == "CON_STATUS"
+    assert len(spec.value_fields) == 2
+    assert any(f["field"] == "LOAD_KW" and f["op"] == ">=" and f["value"] == 5.0 for f in spec.filters)
+    assert any(f["field"] == "OPR_FLG" and f["op"] == "=" and f["value"] == "Y" for f in spec.filters)
+    assert any(f["field"] == "BILL_CYC_CD" and f["op"] == "IN" and f["value"] == ["MRI", "HV"] for f in spec.filters)
+    assert all(isinstance(n, str) for n in spec.notes)
+
+
 def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
-    """Verify standalone script prompts for NL query + Yes/No CSV list & per-group split CSVs."""
+    """Verify standalone script prompts for 4 NL inputs, prints summary at CMD, then downloads NL-requested CSV list."""
     _con, data_dir, _files, tmp = sample_env
     script = PROJECT_ROOT / "master_analysis_standalone.py"
 
-    # Case 1: NL prompt + Yes (list) + Yes (per-group split CSVs)
-    out_yes = tmp / "standalone_nl_yes"
-    proc_yes = subprocess.run(
-        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_yes)],
-        input="DISCOM wise count of consumers where OPR_FLG is Y\ny\ny\n",
+    # Case 1: 4 NL inputs (Rows, Columns, Values, Filters) -> CMD summary -> download KESCO slice -> done
+    out_slice = tmp / "standalone_nl_slice"
+    proc_slice = subprocess.run(
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_slice)],
+        input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\nKESCO\n\n",
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc_yes.returncode == 0, f"STDOUT:\n{proc_yes.stdout}\nSTDERR:\n{proc_yes.stderr}"
-    assert "[NL] Prompt: DISCOM wise count of consumers where OPR_FLG is Y" in proc_yes.stdout
-    assert "[SQL]" in proc_yes.stdout
-    assert "[SUMMARY CSV]" in proc_yes.stdout
-    assert "[SPLIT CSV]" in proc_yes.stdout
-    assert "[PARITY OK]" in proc_yes.stdout
-    assert list(out_yes.glob("master_pivot_summary_*.csv"))
-    assert list(out_yes.glob("master_detail_list_*.csv"))
-    grp_csvs = list(out_yes.glob("groups_*/*_consumers.csv"))
-    assert len(grp_csvs) >= 1
-    summaries = list(out_yes.glob("master_pivot_summary_*.xlsx"))
+    assert proc_slice.returncode == 0, f"STDOUT:\n{proc_slice.stdout}\nSTDERR:\n{proc_slice.stderr}"
+    assert "[SUMMARY TABLE]" in proc_slice.stdout
+    assert "GRAND TOTAL" in proc_slice.stdout
+    assert proc_slice.stdout.index("[SUMMARY TABLE]") < proc_slice.stdout.index("[LIST DOWNLOAD]")
+    assert "[PARITY OK]" in proc_slice.stdout
+    assert list(out_slice.glob("master_pivot_summary_*.csv"))
+    kesco_csvs = list(out_slice.glob("KESCO_*_consumers.csv"))
+    assert len(kesco_csvs) == 1
+    summaries = list(out_slice.glob("master_pivot_summary_*.xlsx"))
     assert summaries
     wb = openpyxl.load_workbook(summaries[0])
     ws = wb.active
-    data_row_links = [ws.cell(row=5, column=1).hyperlink]
+    has_row_link = any(ws.cell(row=r, column=1).hyperlink is not None for r in range(5, ws.max_row))
     wb.close()
-    assert data_row_links[0] is not None
+    assert has_row_link is True
 
-    # Case 2: NL prompt + No (skip consumer-wise CSV list)
+    # Case 2: 4 NL inputs -> CMD summary -> "none" skips list export
     out_no = tmp / "standalone_nl_no"
     proc_no = subprocess.run(
         [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_no)],
-        input="DISCOM wise count of consumers where OPR_FLG is Y\nn\n",
+        input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\nnone\n",
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc_no.returncode == 0, f"STDOUT:\n{proc_no.stdout}\nSTDERR:\n{proc_no.stderr}"
+    assert "[SUMMARY TABLE]" in proc_no.stdout
     assert "[SUMMARY CSV]" in proc_no.stdout
     assert "Skipped consumer-wise list export" in proc_no.stdout
     assert list(out_no.glob("master_pivot_summary_*.csv"))
     assert list(out_no.glob("master_pivot_summary_*.xlsx"))
     assert not list(out_no.glob("master_detail_list_*.csv"))
+
+    # Case 3: 4 NL inputs -> CMD summary -> "each group" splits per-group CSVs
+    out_split = tmp / "standalone_nl_split"
+    proc_split = subprocess.run(
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_split)],
+        input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\neach group\n\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_split.returncode == 0, f"STDOUT:\n{proc_split.stdout}\nSTDERR:\n{proc_split.stderr}"
+    assert "[SPLIT CSV]" in proc_split.stdout
+    assert len(list(out_split.glob("groups_*/*_consumers.csv"))) >= 1

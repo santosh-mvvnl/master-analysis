@@ -36,6 +36,44 @@ EXAMPLE_NL_PROMPTS: List[str] = [
     "Billing cycle wise count of records and total consumption vs METER_STATUS",
 ]
 
+EXAMPLE_NL_STRUCTURED: List[Dict[str, str]] = [
+    {
+        "label": "DISCOM & SUPPLY_TYPE — Load >= 5 KW, OPR_FLG Y, MRI/HV",
+        "rows": "DISCOM, SUPPLY_TYPE",
+        "cols": "",
+        "values": "count of consumers, total billed amount, total outstanding",
+        "filters": "load kw >= 5 and OPR_FLG is Y and billing cycle is MRI or HV",
+    },
+    {
+        "label": "KESCO Division Summary — In Service",
+        "rows": "DIVISION_NAME",
+        "cols": "",
+        "values": "consumer count, sum of paid amount, average load",
+        "filters": "DISCOM is KESCO and connection status is In Service",
+    },
+    {
+        "label": "Circle vs LOAD_UNIT — Distinct Accounts & Arrears > 50,000",
+        "rows": "CIRCLE_NAME",
+        "cols": "LOAD_UNIT",
+        "values": "distinct account count, total arrears",
+        "filters": "arrears > 50000",
+    },
+    {
+        "label": "Top 15 Divisions by Outstanding (MRI/HV, INF_BILL N)",
+        "rows": "DIVISION_NAME",
+        "cols": "",
+        "values": "total outstanding, count of consumers",
+        "filters": "billing cycle in MRI, HV and inf bill = N and top 15",
+    },
+    {
+        "label": "Billing Cycle vs METER_STATUS — Consumption",
+        "rows": "BILL_CYC_CD",
+        "cols": "METER_STATUS",
+        "values": "count of records, total consumption",
+        "filters": "",
+    },
+]
+
 _KNOWN_DISCOM_MAP = {d.upper(): d for d in DISCOMS}
 _KNOWN_DISCOM_MAP["PUVNL"] = "PuVVNL"
 
@@ -294,6 +332,124 @@ def _parse_criteria_clause(
         warnings.append(f"Could not parse condition phrase: '{c}' (skipped — please verify).")
 
     return filters
+
+
+def parse_structured_nl_inputs(
+    rows_text: str,
+    cols_text: str,
+    values_text: str,
+    filters_text: str,
+    available_fields: Sequence[str],
+    config: AppConfig = CONFIG,
+) -> NLQuerySpec:
+    """
+    Parses the 4 explicit natural-language PivotTable inputs (Rows, Columns, Values, Filters)
+    without cross-clause regex ambiguity, reusing the schema-aware synonym dictionary.
+    """
+    r_raw = str(rows_text or "").strip()
+    c_raw = str(cols_text or "").strip()
+    v_raw = str(values_text or "").strip()
+    f_raw = str(filters_text or "").strip()
+
+    prompt_parts: List[str] = []
+    if r_raw:
+        prompt_parts.append(f"Rows: {r_raw}")
+    if c_raw:
+        prompt_parts.append(f"Columns: {c_raw}")
+    if v_raw:
+        prompt_parts.append(f"Values: {v_raw}")
+    if f_raw:
+        prompt_parts.append(f"Filters: {f_raw}")
+
+    spec = NLQuerySpec(raw_prompt=" | ".join(prompt_parts), parser_used="structured-nl")
+    if not available_fields:
+        spec.warnings.append("No dataset columns available.")
+        return spec
+
+    lookup = _build_lookup(available_fields, config.nl_column_synonyms)
+
+    # Extract optional TOP N / LIMIT N from any input box
+    def _pop_limit(txt: str) -> str:
+        m_lim = re.search(r"\b(?:top|first|limit)\s+(\d+)\b", txt, re.IGNORECASE)
+        if m_lim and spec.limit is None:
+            spec.limit = max(1, int(m_lim.group(1)))
+            spec.notes.append(f"Limit: Top {spec.limit} rows")
+            return (txt[: m_lim.start()] + " " + txt[m_lim.end() :]).strip(" ,;and")
+        return txt
+
+    r_clean = _pop_limit(r_raw)
+    v_clean = _pop_limit(v_raw)
+    f_clean = _pop_limit(f_raw)
+
+    # 1. Rows
+    if r_clean:
+        spec.row_fields = _find_all_fields_in_order(r_clean, lookup)
+        if not spec.row_fields:
+            spec.warnings.append(f"Could not match row field(s) from '{r_raw}'.")
+    if not spec.row_fields:
+        fallback_row = next((c for c in ("DISCOM", "DIV_CODE", available_fields[0]) if c in available_fields), "")
+        if fallback_row:
+            spec.row_fields = [fallback_row]
+            if r_raw:
+                spec.warnings.append(f"Defaulted row grouping to '{fallback_row}'.")
+    spec.notes.append(f"Row groups: {', '.join(spec.row_fields)}")
+
+    # 2. Columns (optional cross-tab)
+    if c_raw:
+        c_match = _match_field(c_raw, lookup)
+        if c_match:
+            if c_match in spec.row_fields:
+                spec.warnings.append(f"Column '{c_match}' is already in Rows; keeping it in Rows.")
+            else:
+                spec.col_field = c_match
+                spec.notes.append(f"Column cross-tab: {c_match}")
+        else:
+            spec.warnings.append(f"Could not match column cross-tab field from '{c_raw}' (ignored).")
+
+    # 3. Values (metrics)
+    if v_clean:
+        agg_re = re.compile(
+            r"\b(distinct\s+count|unique\s+count|count\s+distinct|distinct|unique|count|number\s+of|no\.?\s+of|total|sum|average|avg|mean|minimum|min|maximum|max|lowest|highest)\b(?:\s+of)?\s*(.*)$",
+            re.IGNORECASE,
+        )
+        seen_metrics = set()
+        for chunk in re.split(r"\s*(?:,|\band\b|&|\+)\s*", v_clean, flags=re.IGNORECASE):
+            part = chunk.strip(" ,.;:")
+            if not part:
+                continue
+            m_agg = agg_re.search(part)
+            if m_agg:
+                agg_fn = _parse_agg_token(m_agg.group(1))
+                f_col = _match_field(m_agg.group(2).strip(), lookup)
+                if not f_col and "COUNT" in agg_fn:
+                    f_col = "ACCT_ID" if "ACCT_ID" in available_fields else available_fields[0]
+            else:
+                f_col = _match_field(part, lookup)
+                agg_fn = ("SUM" if f_col in NUMERIC_COLUMNS else "COUNT (Records)") if f_col else ""
+            if f_col and agg_fn:
+                if agg_fn in {"SUM", "AVERAGE (Mean)"} and f_col not in NUMERIC_COLUMNS:
+                    spec.warnings.append(f"'{f_col}' is not numeric; using COUNT instead of {agg_fn}.")
+                    agg_fn = "COUNT (Records)"
+                sig = (f_col, agg_fn)
+                if sig not in seen_metrics:
+                    seen_metrics.add(sig)
+                    spec.value_fields.append({"field": f_col, "agg": agg_fn, "label": make_value_label(f_col, agg_fn)})
+            else:
+                spec.warnings.append(f"Could not match value metric from '{part}'.")
+    if not spec.value_fields:
+        fallback_val = "ACCT_ID" if "ACCT_ID" in available_fields else available_fields[0]
+        spec.value_fields = [{"field": fallback_val, "agg": "COUNT (Records)", "label": make_value_label(fallback_val, "COUNT (Records)")}]
+        if v_raw:
+            spec.warnings.append(f"Defaulted metric to Count of {fallback_val}.")
+    spec.notes.append("Metrics: " + ", ".join(v["label"] for v in spec.value_fields))
+
+    # 4. Filters (optional)
+    if f_clean:
+        f_stripped = re.sub(r"^(?:where|having|filtered\s+by|filter\s+by)\s+", "", f_clean, flags=re.IGNORECASE).strip()
+        if f_stripped:
+            spec.filters = _parse_criteria_clause(f_stripped, lookup, available_fields, spec.notes, spec.warnings)
+
+    return spec
 
 
 def parse_nl_deterministic(

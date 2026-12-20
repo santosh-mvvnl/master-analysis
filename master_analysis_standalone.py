@@ -611,6 +611,156 @@ def parse_nl_cli(prompt: str, available_fields: Sequence[str]) -> Tuple[List[str
     return rows, col_f, vals, flts, limit_n
 
 
+def parse_structured_nl_cli(
+    rows_text: str,
+    cols_text: str,
+    values_text: str,
+    filters_text: str,
+    available_fields: Sequence[str],
+) -> Tuple[List[str], Optional[str], List[Dict[str, str]], List[Dict[str, Any]], Optional[int]]:
+    """Parses explicit 4-field natural language inputs (Rows, Columns, Values, Filters)."""
+    r_raw = str(rows_text or "").strip() or "DISCOM, SUPPLY_TYPE"
+    c_raw = str(cols_text or "").strip()
+    v_raw = str(values_text or "").strip() or "count of consumers, total billed amount"
+    f_raw = re.sub(r"^(?:where|having|filtered\s+by|filter\s+by)\s+", "", str(filters_text or "").strip(), flags=re.IGNORECASE).strip()
+
+    parts = [f"{r_raw} wise {v_raw}"]
+    if c_raw:
+        parts.append(f"vs {c_raw}")
+    if f_raw:
+        parts.append(f"where {f_raw}")
+    return parse_nl_cli(" ".join(parts), available_fields)
+
+
+def print_cmd_summary_table(
+    summary_df: pd.DataFrame,
+    val_specs: Sequence[Dict[str, str]],
+    row_fields: Sequence[str],
+    max_rows: int = 50,
+) -> None:
+    """Prints the summary table right in CMD with Indian number grouping and a GRAND TOTAL row."""
+    print("\n[SUMMARY TABLE]")
+    if summary_df.empty:
+        print("  (No matching records)")
+        return
+    cols = [str(c) for c in summary_df.columns]
+    count_cols = {s["label"] for s in val_specs if "COUNT" in s["agg"].upper()}
+
+    def _fmt(val: Any, col_name: str) -> str:
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return "-"
+        if isinstance(val, (int, np.integer)):
+            return format_in(int(val), 0)
+        if isinstance(val, (float, np.floating)):
+            return format_in(float(val), 0 if col_name in count_cols else 2)
+        return str(val)
+
+    disp_df = summary_df.head(max_rows)
+    str_rows: List[List[str]] = [
+        [_fmt(row_vals[i], cols[i]) for i in range(len(cols))]
+        for row_vals in disp_df.itertuples(index=False, name=None)
+    ]
+    gt_row: List[str] = []
+    for i, c_name in enumerate(cols):
+        if c_name in row_fields:
+            gt_row.append("GRAND TOTAL" if i == 0 else "")
+        elif pd.api.types.is_numeric_dtype(summary_df[c_name]):
+            gt_row.append(_fmt(summary_df[c_name].sum(), c_name))
+        else:
+            gt_row.append("")
+
+    widths = [len(c) for c in cols]
+    for r in str_rows + [gt_row]:
+        for i, cell in enumerate(r):
+            if len(cell) > widths[i]:
+                widths[i] = len(cell)
+
+    def _line(cells: Sequence[str], is_header: bool = False) -> str:
+        out = []
+        for i, cell in enumerate(cells):
+            if not is_header and cols[i] not in row_fields and pd.api.types.is_numeric_dtype(summary_df[cols[i]]):
+                out.append(cell.rjust(widths[i]))
+            else:
+                out.append(cell.ljust(widths[i]))
+        return " | ".join(out)
+
+    sep = "-+-".join("-" * w for w in widths)
+    print(_line(cols, is_header=True))
+    print(sep)
+    for r in str_rows:
+        print(_line(r))
+    if len(summary_df) > max_rows:
+        print(f"... ({format_in(len(summary_df) - max_rows)} more row(s) omitted; see summary CSV/Excel)")
+    print(sep)
+    print(_line(gt_row))
+
+
+def parse_list_request_nl(
+    request_text: str,
+    summary_df: pd.DataFrame,
+    row_fields: Sequence[str],
+    avail_cols: Sequence[str],
+) -> Tuple[str, List[Dict[str, Any]], str]:
+    """
+    Parses the post-summary natural-language list download request.
+    Returns `(mode, extra_filters, filename_stem)` where mode is one of:
+      'skip' | 'all' | 'split' | 'slice' | 'invalid'
+    """
+    raw = str(request_text or "").strip()
+    low = raw.lower()
+    if not raw or low in {"none", "no", "n", "skip", "exit", "quit", "done"}:
+        return "skip", [], ""
+    if low in {"all", "grand total", "everything", "full", "all consumers", "full list", "yes", "y"}:
+        return "all", [], "GRAND_TOTAL"
+    if low in {"each", "each group", "per group", "separate", "split", "all groups", "group wise", "groupwise"}:
+        return "split", [], "GROUPS"
+
+    # 1. Try matching bare row-group values shown in the CMD summary table (e.g. "KESCO", "DVVNL, MVVNL")
+    tokens = [t.strip(" '\"") for t in re.split(r"\s*(?:,|\band\b|\bor\b)\s*", raw, flags=re.IGNORECASE) if t.strip(" '\"")]
+    if tokens and not any(op in raw.lower() for op in (">=", "<=", "!=", "=", "<", ">", " is ", " in ", " where ")):
+        matched_by_col: Dict[str, List[str]] = {}
+        matched_all = True
+        for tok in tokens:
+            hit_col: Optional[str] = None
+            hit_val: Optional[str] = None
+            for rf in row_fields:
+                if rf in summary_df.columns:
+                    lut = {str(v).strip().upper(): str(v).strip() for v in summary_df[rf].dropna().unique()}
+                    if tok.upper() in lut:
+                        hit_col = rf
+                        hit_val = lut[tok.upper()]
+                        break
+            if hit_col and hit_val is not None:
+                matched_by_col.setdefault(hit_col, [])
+                if hit_val not in matched_by_col[hit_col]:
+                    matched_by_col[hit_col].append(hit_val)
+            else:
+                matched_all = False
+                break
+        if matched_all and matched_by_col:
+            extra_flts: List[Dict[str, Any]] = []
+            stem_parts: List[str] = []
+            for col_name, vals in matched_by_col.items():
+                if len(vals) == 1:
+                    extra_flts.append({"field": col_name, "op": "=", "value": vals[0]})
+                    stem_parts.append(vals[0])
+                else:
+                    extra_flts.append({"field": col_name, "op": "IN", "value": vals})
+                    stem_parts.append("_".join(vals))
+            return "slice", extra_flts, "_".join(stem_parts)
+
+    # 2. Otherwise parse natural-language filter conditions (e.g. "DISCOM is KESCO and load kw >= 10")
+    cleaned = re.sub(r"^(?:where|for|only|download|list\s+of|consumers\s+where)\s+", "", raw, flags=re.IGNORECASE).strip()
+    _r, _c, _v, parsed_flts, _lim = parse_nl_cli(f"DISCOM wise count where {cleaned}", avail_cols)
+    if parsed_flts:
+        stem = "_".join(
+            f"{f['field']}_{'-'.join(str(x) for x in f['value']) if isinstance(f['value'], list) else f['value']}"
+            for f in parsed_flts
+        )
+        return "slice", parsed_flts, stem
+    return "invalid", [], ""
+
+
 def choose_export_format(row_count: int, col_count: int, requested: str) -> Tuple[str, Optional[str]]:
     req = requested.strip().lower()
     if req in {"csv", "csv.gz"}:
@@ -1023,36 +1173,27 @@ def main() -> int:
     explicit_pivot_flags = {"--ask", "--rows", "--col", "--values", "--filter", "--where"}
     has_explicit_pivot = any(a.split("=", 1)[0] in explicit_pivot_flags for a in sys.argv[1:])
     interactive_nl = False
+    ask_limit: Optional[int] = None
+    desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') LIMIT 0").fetchall()]
+    avail_cols = list(dict.fromkeys(ALL_DERIVED_COLUMNS + desc_cols))
 
     if not ask_prompt and not args.no_nl and not has_explicit_pivot:
         interactive_nl = True
-        print("\n[NATURAL LANGUAGE] Describe your criteria & summary (e.g. DISCOM wise count of consumers where load kw >= 5 and OPR_FLG is Y)")
+        print("\n[NATURAL LANGUAGE PIVOT INPUT] Enter your request in plain English for each section:")
         try:
-            nl_entered = input("Enter natural language prompt (or press Enter for default pivot DISCOM, SUPPLY_TYPE): ").strip()
+            nl_rows_in = input("  1. Rows (e.g. DISCOM, SUPPLY_TYPE) [Enter = DISCOM, SUPPLY_TYPE]: ").strip()
+            nl_cols_in = input("  2. Columns (optional cross-tab, e.g. CON_STATUS) [Enter = none]: ").strip()
+            nl_vals_in = input("  3. Values (e.g. count of consumers, total billed amount) [Enter = count of consumers, total billed amount]: ").strip()
+            nl_flts_in = input("  4. Filters (e.g. load kw >= 5 and OPR_FLG is Y and billing cycle is MRI or HV) [Enter = none]: ").strip()
         except EOFError:
-            nl_entered = ""
-        if nl_entered:
-            ask_prompt = nl_entered
-
-    if interactive_nl and not args.skip_list:
-        try:
-            ans_list = input("Export consumer-wise CSV list file? [Y/n]: ").strip().lower()
-        except EOFError:
-            ans_list = "y"
-        if ans_list in {"n", "no"}:
-            args.skip_list = True
-        elif not args.split_csv:
-            try:
-                ans_split = input("Also export separate consumer-wise CSV per summary group? [y/N]: ").strip().lower()
-            except EOFError:
-                ans_split = "n"
-            if ans_split in {"y", "yes"}:
-                args.split_csv = True
-
-    ask_limit: Optional[int] = None
-    if ask_prompt:
-        desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') LIMIT 0").fetchall()]
-        avail_cols = list(dict.fromkeys(ALL_DERIVED_COLUMNS + desc_cols))
+            nl_rows_in, nl_cols_in, nl_vals_in, nl_flts_in = "", "", "", ""
+        row_fields, col_field, val_specs, nl_filters, ask_limit = parse_structured_nl_cli(
+            nl_rows_in, nl_cols_in, nl_vals_in, nl_flts_in, avail_cols
+        )
+        filters = list(filters) + nl_filters
+        ask_prompt = f"Rows={nl_rows_in or 'DISCOM, SUPPLY_TYPE'} | Columns={nl_cols_in or 'none'} | Values={nl_vals_in or 'count of consumers, total billed amount'} | Filters={nl_flts_in or 'none'}"
+        print(f"[NL] Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
+    elif ask_prompt:
         row_fields, col_field, val_specs, nl_filters, ask_limit = parse_nl_cli(ask_prompt, avail_cols)
         filters = list(filters) + nl_filters
         print(f"[NL] Prompt: {ask_prompt}")
@@ -1114,18 +1255,120 @@ def main() -> int:
     else:
         summary_df = raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs})
 
+    # Always show formatted Summary Table right in CMD (Indian number grouping, Rule #8)
+    print_cmd_summary_table(summary_df, val_specs, row_fields)
+
+    # Parity check against COUNT metric immediately after showing summary
+    for spec in val_specs:
+        if spec["agg"] == "COUNT" and spec["alias"] in raw_df.columns and not ask_limit:
+            sum_cnt = int(round(float(raw_df[spec["alias"]].sum())))
+            status = "[PARITY OK]" if sum_cnt == expected_rows else "[PARITY MISMATCH]"
+            print(f"{status} Summary {spec['label']}={format_in(sum_cnt)} vs SQL COUNT(*)={format_in(expected_rows)}")
+
     # Always export Summary CSV alongside Excel Summary
     summary_csv_path = out_dir / f"master_pivot_summary_{stamp}.csv"
     t_sc = time.perf_counter()
     summary_df.to_csv(summary_csv_path, index=False, encoding="utf-8")
     print(f"[SUMMARY CSV] Exported {format_in(len(summary_df))} group(s) -> {summary_csv_path} ({time.perf_counter() - t_sc:.2f}s)")
 
-    # Export Detailed List first so Summary .xlsx can embed live clickable hyperlinks
+    # Helper closures for consumer-wise detail exports
+    detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
+    derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in ALL_DERIVED_COLUMNS)
+
+    def _export_split_groups(row_links_map: Dict[int, Path]) -> None:
+        if summary_df.empty or not row_fields:
+            return
+        groups_dir = out_dir / f"groups_{stamp}"
+        groups_dir.mkdir(parents=True, exist_ok=True)
+        cnt_col = next((s["label"] for s in val_specs if s["agg"] == "COUNT" and s["label"] in summary_df.columns), None)
+        print(f"[SPLIT CSV] Exporting {format_in(len(summary_df))} group CSV file(s) -> {groups_dir}")
+        for row_idx, row_dict in enumerate(summary_df.to_dict(orient="records")):
+            grp_filters = list(filters) + [{"field": rf, "op": "=", "value": str(row_dict[rf])} for rf in row_fields]
+            grp_where, grp_params = build_where(grp_filters, args.where or None)
+            grp_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{grp_where}"
+            raw_stem = "_".join(str(row_dict[rf]) for rf in row_fields)
+            safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_stem).strip("._-")[:90] or f"group_{row_idx + 1}"
+            tmp_grp = groups_dir / f"{safe_stem}.csv"
+            g_rows, g_elapsed = export_detail_csv(con, grp_sql, grp_params, tmp_grp, compress_gzip=False)
+            final_grp = groups_dir / f"{safe_stem}_{g_rows}_consumers.csv"
+            if final_grp.exists():
+                final_grp.unlink()
+            tmp_grp.rename(final_grp)
+            row_links_map[row_idx] = final_grp
+            if cnt_col is not None:
+                exp_g = int(round(float(row_dict[cnt_col])))
+                g_status = "[PARITY OK]" if g_rows == exp_g else "[PARITY MISMATCH]"
+                print(f"  {g_status} {final_grp.name} ({format_in(g_rows)} rows, {g_elapsed:.2f}s)")
+            else:
+                print(f"  [LIST] {final_grp.name} ({format_in(g_rows)} rows, {g_elapsed:.2f}s)")
+
     list_path: Optional[Path] = None
     row_links: Dict[int, Path] = {}
-    if not args.skip_list:
-        detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
-        derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in ALL_DERIVED_COLUMNS)
+
+    if interactive_nl and not args.skip_list:
+        print(
+            "\n[LIST DOWNLOAD] After reviewing the summary above, specify in natural language which consumer-wise CSV list to download:\n"
+            "  Examples: 'KESCO' | 'DVVNL, MVVNL' | 'DISCOM is MVVNL and load kw >= 10' | 'all' | 'each group' | Enter/'none' to skip"
+        )
+        while True:
+            try:
+                list_req = input("Download consumer-wise CSV list for: ").strip()
+            except EOFError:
+                break
+            mode, extra_flts, req_stem = parse_list_request_nl(list_req, summary_df, row_fields, avail_cols)
+            if mode == "skip":
+                if not list_path and not row_links:
+                    print("[LIST] Skipped consumer-wise list export per user selection.")
+                break
+            if mode == "invalid":
+                print(f"  [WARN] Could not understand '{list_req}'. Try a group name from the table, a filter like 'OPR_FLG is Y', 'all', 'each group', or Enter to skip.")
+                continue
+            if mode == "all":
+                detail_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{where_sql}"
+                sample_cols = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", params).fetchall()
+                col_count = len(sample_cols)
+                resolved_fmt, notice = choose_export_format(expected_rows, col_count, args.format)
+                if notice:
+                    print(f"[NOTICE] {notice}")
+                list_path = out_dir / f"master_detail_list_{stamp}.{resolved_fmt}"
+                if resolved_fmt == "csv":
+                    actual_rows, l_elapsed = export_detail_csv(con, detail_sql, params, list_path, compress_gzip=False)
+                elif resolved_fmt == "csv.gz":
+                    actual_rows, l_elapsed = export_detail_csv(con, detail_sql, params, list_path, compress_gzip=True)
+                else:
+                    actual_rows, l_elapsed = export_detail_xlsx_stream(con, detail_sql, params, list_path)
+                status = "[PARITY OK]" if actual_rows == expected_rows else "[PARITY MISMATCH]"
+                print(f"[LIST] Exported {format_in(actual_rows)} row(s) x {col_count} cols -> {list_path} ({l_elapsed:.2f}s) | {status}")
+            elif mode == "split":
+                _export_split_groups(row_links)
+            elif mode == "slice":
+                sl_filters = list(filters) + extra_flts
+                sl_where, sl_params = build_where(sl_filters, args.where or None)
+                sl_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{sl_where}"
+                safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", req_stem).strip("._-")[:90] or "slice"
+                tmp_sl = out_dir / f"{safe_stem}_{stamp}.csv"
+                sl_rows, sl_elapsed = export_detail_csv(con, sl_sql, sl_params, tmp_sl, compress_gzip=False)
+                final_sl = out_dir / f"{safe_stem}_{sl_rows}_consumers.csv"
+                if final_sl.exists():
+                    final_sl.unlink()
+                tmp_sl.rename(final_sl)
+                if list_path is None:
+                    list_path = final_sl
+                # Check parity against matching summary row when a single exact group matches
+                cnt_col = next((s["label"] for s in val_specs if s["agg"] == "COUNT" and s["label"] in summary_df.columns), None)
+                exp_sl: Optional[int] = None
+                if cnt_col is not None and len(extra_flts) == 1 and extra_flts[0]["op"] == "=" and extra_flts[0]["field"] in summary_df.columns:
+                    sub = summary_df[summary_df[extra_flts[0]["field"]].astype(str) == str(extra_flts[0]["value"])]
+                    if not sub.empty:
+                        exp_sl = int(round(float(sub[cnt_col].sum())))
+                        for r_idx in sub.index:
+                            row_links[int(r_idx)] = final_sl
+                if exp_sl is not None:
+                    sl_status = "[PARITY OK]" if sl_rows == exp_sl else "[PARITY MISMATCH]"
+                    print(f"[LIST] {sl_status} Exported {format_in(sl_rows)} row(s) -> {final_sl} ({sl_elapsed:.2f}s)")
+                else:
+                    print(f"[LIST] Exported {format_in(sl_rows)} row(s) -> {final_sl} ({sl_elapsed:.2f}s)")
+    elif not args.skip_list:
         detail_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{where_sql}"
         sample_cols = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", params).fetchall()
         col_count = len(sample_cols)
@@ -1146,32 +1389,8 @@ def main() -> int:
             f"[LIST] Exported {format_in(actual_rows)} row(s) x {col_count} cols -> {list_path} "
             f"({l_elapsed:.2f}s) | {status}"
         )
-
-        # Optional per-group consumer-wise CSV files (--split-csv or interactive yes)
-        if args.split_csv and not summary_df.empty and row_fields:
-            groups_dir = out_dir / f"groups_{stamp}"
-            groups_dir.mkdir(parents=True, exist_ok=True)
-            cnt_col = next((s["label"] for s in val_specs if s["agg"] == "COUNT" and s["label"] in summary_df.columns), None)
-            print(f"[SPLIT CSV] Exporting {format_in(len(summary_df))} group CSV file(s) -> {groups_dir}")
-            for row_idx, row_dict in enumerate(summary_df.to_dict(orient="records")):
-                grp_filters = list(filters) + [{"field": rf, "op": "=", "value": str(row_dict[rf])} for rf in row_fields]
-                grp_where, grp_params = build_where(grp_filters, args.where or None)
-                grp_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{grp_where}"
-                raw_stem = "_".join(str(row_dict[rf]) for rf in row_fields)
-                safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_stem).strip("._-")[:90] or f"group_{row_idx + 1}"
-                tmp_grp = groups_dir / f"{safe_stem}.csv"
-                g_rows, g_elapsed = export_detail_csv(con, grp_sql, grp_params, tmp_grp, compress_gzip=False)
-                final_grp = groups_dir / f"{safe_stem}_{g_rows}_consumers.csv"
-                if final_grp.exists():
-                    final_grp.unlink()
-                tmp_grp.rename(final_grp)
-                row_links[row_idx] = final_grp
-                if cnt_col is not None:
-                    exp_g = int(round(float(row_dict[cnt_col])))
-                    g_status = "[PARITY OK]" if g_rows == exp_g else "[PARITY MISMATCH]"
-                    print(f"  {g_status} {final_grp.name} ({format_in(g_rows)} rows, {g_elapsed:.2f}s)")
-                else:
-                    print(f"  [LIST] {final_grp.name} ({format_in(g_rows)} rows, {g_elapsed:.2f}s)")
+        if args.split_csv:
+            _export_split_groups(row_links)
     else:
         print("[LIST] Skipped consumer-wise list export per user selection.")
 
@@ -1186,13 +1405,6 @@ def main() -> int:
         row_links=row_links or None,
     )
     print(f"[SUMMARY] Exported {format_in(len(summary_df))} group(s) -> {summary_path} ({s_elapsed:.2f}s)")
-
-    # Parity check against COUNT metric if present
-    for spec in val_specs:
-        if spec["agg"] == "COUNT" and spec["alias"] in raw_df.columns and not ask_limit:
-            sum_cnt = int(round(float(raw_df[spec["alias"]].sum())))
-            status = "[PARITY OK]" if sum_cnt == expected_rows else "[PARITY MISMATCH]"
-            print(f"{status} Summary {spec['label']}={format_in(sum_cnt)} vs SQL COUNT(*)={format_in(expected_rows)}")
 
     con.close()
     print("[DONE] Standalone execution completed successfully.")

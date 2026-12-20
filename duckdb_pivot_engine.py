@@ -1275,3 +1275,115 @@ def export_pivot_to_excel(
     ws.freeze_panes = "A5"
     wb.save(output_path)
     return output_path
+
+
+# ----------------- RULE #15: INTERACTIVE FOLDER / FILE SELECTION & VALIDATION -----------------
+def _run_tk_dialog(mode: str, title: str, initial_dir: str = "", filetypes_spec: str = "") -> Optional[str]:
+    """
+    Runs a native topmost tkinter file/folder picker in a short-lived subprocess so
+    Streamlit / multi-threaded hosts never hit Tcl main-thread errors.
+    Returns selected path string, '' if cancelled, or None if tkinter/GUI is unavailable.
+    """
+    import subprocess
+    import sys
+
+    helper = (
+        "import sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "mode, title, init_dir, ft = sys.argv[1:5]\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "if mode == 'dir':\n"
+        "    res = filedialog.askdirectory(title=title, initialdir=init_dir or None)\n"
+        "else:\n"
+        "    types = [('Excel Workbooks', '*.xlsx *.xls *.xlsm'), ('All Files', '*.*')] if not ft else "
+        "[tuple(pair.split('|', 1)) for pair in ft.split(';') if '|' in pair]\n"
+        "    res = filedialog.askopenfilename(title=title, initialdir=init_dir or None, filetypes=types)\n"
+        "root.destroy()\n"
+        "print(res or '', end='')\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", helper, mode, title, initial_dir or "", filetypes_spec],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0:
+            logger.warning("Native picker dialog unavailable: %s", proc.stderr.strip())
+            return None
+        return proc.stdout.strip()
+    except Exception as exc:
+        logger.warning("Could not launch native picker dialog: %s", exc)
+        return None
+
+
+def pick_folder_dialog(
+    title: str = "Select Master Data Folder",
+    initial_dir: str = "",
+) -> Optional[str]:
+    """Opens a native OS folder selection dialog. Returns path, '' on cancel, or None if unavailable."""
+    safe_init = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else ""
+    return _run_tk_dialog("dir", title, safe_init)
+
+
+def pick_file_dialog(
+    title: str = "Select Division Mapping Workbook",
+    initial_dir: str = "",
+    filetypes_spec: str = "Excel Workbooks|*.xlsx *.xls *.xlsm;All Files|*.*",
+) -> Optional[str]:
+    """Opens a native OS file selection dialog. Returns path, '' on cancel, or None if unavailable."""
+    safe_init = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else (
+        os.path.dirname(initial_dir) if (initial_dir and os.path.exists(initial_dir)) else ""
+    )
+    return _run_tk_dialog("file", title, safe_init, filetypes_spec)
+
+
+def validate_source_folder(
+    folder_path: str,
+    glob_pattern: Optional[str] = None,
+) -> Tuple[bool, str, pd.DataFrame]:
+    """
+    Validates a user-selected master data directory (Rule #15.4).
+    Returns `(is_valid, error_message, catalog_df)`.
+    """
+    empty_df = pd.DataFrame(columns=["filepath", "discom", "div_code", "filename", "size_mb", "mtime"])
+    raw = str(folder_path or "").strip().strip('"').strip("'")
+    if not raw:
+        return False, "No master data folder selected. Please select a folder before importing.", empty_df
+    p = Path(raw)
+    if not p.exists():
+        return False, f"Selected folder does not exist: {raw}", empty_df
+    if not p.is_dir():
+        return False, f"Selected path is not a folder: {raw}", empty_df
+
+    pattern = glob_pattern or CONFIG.file_glob_pattern
+    df = scan_master_files(str(p), pattern)
+    if df.empty and pattern != "*.csv.gz":
+        # Support flat directories containing .csv.gz or .csv directly
+        df = scan_master_files(str(p), "*.csv.gz")
+    if df.empty:
+        df = scan_master_files(str(p), "*.csv")
+    if df.empty:
+        return False, f"No readable CSV/CSV.GZ data files found in: {raw}", empty_df
+    return True, "", df
+
+
+def validate_mapping_file(
+    file_path: str,
+    allowed_exts: Sequence[str] = (".xlsx", ".xls", ".xlsm"),
+) -> Tuple[bool, str]:
+    """Validates a user-selected reference mapping workbook (Rule #15.4)."""
+    raw = str(file_path or "").strip().strip('"').strip("'")
+    if not raw:
+        return False, "No mapping file selected. Choose an Excel workbook or check 'Skip division mapping'."
+    p = Path(raw)
+    if not p.exists():
+        return False, f"Selected mapping file does not exist: {raw}"
+    if not p.is_file():
+        return False, f"Selected mapping path is not a file: {raw}"
+    if p.suffix.lower() not in {e.lower() for e in allowed_exts}:
+        return False, f"Unsupported mapping file extension '{p.suffix}'. Expected one of: {', '.join(allowed_exts)}"
+    return True, ""

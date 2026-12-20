@@ -10,15 +10,16 @@ Interactive, Excel-style **2x2 PivotTable Analytics Portal** directly querying a
 
 ---
 
-## Global Standards Compliance (`global.md` Rules 1–14)
+## Global Standards Compliance (`global.md` Rules 1–15)
 - **Rule #4 — Zero Synthetic Data:** Dynamic authentic values only from DuckDB; missing/absent fields render as `"-"` (zero placeholder options or defaults).
 - **Rule #6 — 1:1 Summary-to-Detail Parity:** Live `SQL COUNT(*)` reconciliation (`[PARITY OK]` / `[PARITY MISMATCH]`) and drill-down record-level exports preserving every active filter.
 - **Rule #7 & #12 — Excel AutoFilter Semantics & Cascading Filters:** Popover dropdowns with permanent top search box, unchecked-on-search default, `(Select All Search Results)`, `Add current selection to filter`, persistent committed-base snapshot, independent-exclusion DuckDB distinct lookups with caching, and dedicated **Reset All Filters**.
 - **Rule #8 — Indian Number Formatting:** Centralized `format_in()` and `format_metric_value()` across KPI cards, tables, charts, tooltips, and Excel exports (`1,00,000`, `₹ Cr`; `0` decimals for counts, `2` decimals for amounts/loads).
 - **Rule #9 — Configuration-Driven & Parameterized SQL:** Central [config.py](config.py) with env-var / JSON overrides, dynamic schema discovery (`discover_master_columns()`), safe identifier quoting, parameterized `?` filter bindings, and read-only validation on optional custom predicates.
-- **Rule #10 — Automated Tests & Logging:** `tests/test_master_analysis.py` covering formatting, SQL safety, empty/null/duplicate/apostrophe cases, cascading filters, multi-metric 2D pivots, parity verification, tiered exports, and standalone CLI execution.
+- **Rule #10 — Automated Tests & Logging:** `tests/test_master_analysis.py` covering formatting, SQL safety, empty/null/duplicate/apostrophe cases, cascading filters, multi-metric 2D pivots, parity verification, tiered exports, dynamic batching, Rule #15 interactive pickers/validators, and standalone CLI execution.
 - **Rule #13 — Portable Standalone CMD Script:** Self-contained `master_analysis_standalone.py` exporting both **Summary** (`.xlsx`) and **Detailed List** files with `--format auto|xlsx|csv|csv.gz`, auto-format thresholds (`AUTO_EXCEL_MAX_ROWS = 100_000`, `AUTO_EXCEL_MAX_CELLS = 5_000_000`), native DuckDB `COPY` CSV/CSV.GZ, and tiered styled vs. streaming `openpyxl(write_only=True)` Excel exports.
-- **Rule #14 — DuckDB Default Engine:** Multi-threaded vectorized SQL directly over compressed `.csv.gz` master registers with Streamlit presentation layer.
+- **Rule #14 & 14.12 — DuckDB Default Engine & Dynamic Host Sizing:** Multi-threaded vectorized SQL directly over compressed `.csv.gz` master registers with runtime-calculated `memory_limit`, `threads`, and `max_temp_directory_size` from host RAM/CPU/disk, explicit `temp_directory` spilling, `enable_external_file_cache = false`, `union_by_name` mismatch fallback, and RAM-scaled batched execution.
+- **Rule #15 — Mandatory Interactive Folder / File Selection:** Neither the portal nor standalone CLI silently auto-imports hard-coded paths. The portal asks you to browse/enter and confirm the data folder and optional mapping workbook before loading; the standalone CLI opens native OS dialogs (with CMD fallback when headless or `--no-gui`), supports explicit `--input` / `--mapping` / `--no-mapping` flags for automation, validates paths, handles cancellation cleanly, and prints an audit summary before querying.
 
 ---
 

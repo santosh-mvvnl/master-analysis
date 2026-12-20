@@ -46,11 +46,15 @@ from duckdb_pivot_engine import (
     inline_sql_params,
     is_count_metric,
     normalize_value_specs,
+    pick_file_dialog,
+    pick_folder_dialog,
     register_division_mapping,
     reshape_to_pivot_matrix,
     scan_master_files,
     select_export_format,
     validate_custom_predicate,
+    validate_mapping_file,
+    validate_source_folder,
     verify_count_parity,
 )
 from master_schema import (
@@ -301,6 +305,7 @@ def load_source_schema(sample_file: str, sample_mtime: float) -> Tuple[List[str]
 def cached_distinct_values(
     files_sig: str,
     file_tuple: Tuple[str, ...],
+    mapping_path: str,
     target_field: str,
     other_filters_json: str,
     custom_predicate: str,
@@ -309,7 +314,7 @@ def cached_distinct_values(
     other_filters = json.loads(other_filters_json) if other_filters_json else []
     con_local = get_duckdb_connection(db_path=":memory:")
     try:
-        register_division_mapping(con_local, CONFIG.mapping_file_path, config=CONFIG)
+        register_division_mapping(con_local, mapping_path, config=CONFIG)
         return get_distinct_filter_values(
             con_local,
             list(file_tuple),
@@ -322,7 +327,166 @@ def cached_distinct_values(
         con_local.close()
 
 
-catalog_df = load_catalog(CONFIG.master_data_dir, CONFIG.file_glob_pattern)
+# ----------------- RULE #15: MANDATORY INTERACTIVE DATA SOURCE SELECTION -----------------
+def _clear_loaded_data_state() -> None:
+    for k in (
+        "latest_pivot_df",
+        "latest_query_duration",
+        "latest_sql",
+        "latest_params",
+        "latest_query_sig",
+        "latest_snapshot",
+    ):
+        st.session_state.pop(k, None)
+
+
+def _init_source_picker_ui() -> None:
+    st.session_state.setdefault("src_folder_input", "")
+    st.session_state.setdefault("src_mapping_input", "")
+    st.session_state.setdefault("src_skip_mapping", False)
+    st.session_state.setdefault("src_picker_notice", "")
+
+
+def _render_source_selector_controls(key_ns: str) -> None:
+    """Renders folder/file browse buttons + path inputs + confirmation button (Rule #15)."""
+    _init_source_picker_ui()
+
+    st.markdown("**1. Master Data Folder (Required)**")
+    st.caption(f"Suggested path (not auto-loaded): `{CONFIG.master_data_dir}`")
+    fc1, fc2 = st.columns([3, 1])
+    with fc1:
+        st.text_input(
+            "Master data folder path",
+            key=f"src_folder_widget_{key_ns}",
+            value=st.session_state["src_folder_input"],
+            placeholder="Browse or paste master data folder path...",
+            label_visibility="collapsed",
+        )
+        st.session_state["src_folder_input"] = st.session_state[f"src_folder_widget_{key_ns}"]
+    with fc2:
+        if st.button("Browse Folder", key=f"btn_browse_dir_{key_ns}", use_container_width=True):
+            picked = pick_folder_dialog(
+                "Select Master Data Folder",
+                initial_dir=st.session_state["src_folder_input"] or CONFIG.master_data_dir,
+            )
+            if picked is None:
+                st.session_state["src_picker_notice"] = (
+                    "Native folder dialog unavailable in this environment. Please paste the folder path manually."
+                )
+            elif picked:
+                st.session_state["src_folder_input"] = picked
+                st.session_state["src_picker_notice"] = ""
+            else:
+                st.session_state["src_picker_notice"] = "Folder selection cancelled. No data was imported."
+            st.rerun()
+
+    st.markdown("**2. Division Mapping Workbook (Optional Reference)**")
+    st.caption(f"Suggested file (not auto-loaded): `{CONFIG.mapping_file_path}`")
+    skip_map = st.checkbox(
+        "Skip division mapping (use raw columns only)",
+        value=bool(st.session_state["src_skip_mapping"]),
+        key=f"chk_skip_map_{key_ns}",
+    )
+    st.session_state["src_skip_mapping"] = skip_map
+
+    if not skip_map:
+        mc1, mc2 = st.columns([3, 1])
+        with mc1:
+            st.text_input(
+                "Division mapping file path",
+                key=f"src_map_widget_{key_ns}",
+                value=st.session_state["src_mapping_input"],
+                placeholder="Browse or paste .xlsx mapping workbook path...",
+                label_visibility="collapsed",
+            )
+            st.session_state["src_mapping_input"] = st.session_state[f"src_map_widget_{key_ns}"]
+        with mc2:
+            if st.button("Browse File", key=f"btn_browse_map_{key_ns}", use_container_width=True):
+                picked_f = pick_file_dialog(
+                    "Select Division Mapping Workbook",
+                    initial_dir=st.session_state["src_mapping_input"] or CONFIG.mapping_file_path,
+                )
+                if picked_f is None:
+                    st.session_state["src_picker_notice"] = (
+                        "Native file dialog unavailable in this environment. Please paste the file path manually."
+                    )
+                elif picked_f:
+                    st.session_state["src_mapping_input"] = picked_f
+                    st.session_state["src_picker_notice"] = ""
+                else:
+                    st.session_state["src_picker_notice"] = "Mapping file selection cancelled."
+                st.rerun()
+
+    if st.session_state.get("src_picker_notice"):
+        st.info(st.session_state["src_picker_notice"])
+
+    if st.button("Confirm & Load Data Sources", key=f"btn_confirm_src_{key_ns}", type="primary", use_container_width=True):
+        folder_raw = st.session_state["src_folder_input"].strip().strip('"').strip("'")
+        ok_dir, err_dir, preview_df = validate_source_folder(folder_raw, CONFIG.file_glob_pattern)
+        if not ok_dir:
+            st.error(err_dir)
+            return
+
+        map_raw = ""
+        if not st.session_state["src_skip_mapping"]:
+            map_raw = st.session_state["src_mapping_input"].strip().strip('"').strip("'")
+            ok_map, err_map = validate_mapping_file(map_raw)
+            if not ok_map:
+                st.error(err_map)
+                return
+
+        _clear_loaded_data_state()
+        st.session_state["confirmed_data_dir"] = folder_raw
+        st.session_state["confirmed_mapping_path"] = map_raw
+        st.session_state["confirmed_skip_mapping"] = bool(st.session_state["src_skip_mapping"])
+        st.session_state["confirmed_catalog_df"] = preview_df
+        st.session_state["src_picker_notice"] = ""
+        st.session_state["duckdb_con_ver"] = 0  # Force fresh div_map registration
+        st.rerun()
+
+
+# Render header before source gate so user sees polished UI immediately
+h_col1, h_col2 = st.columns([3, 1])
+with h_col1:
+    render_html(
+        """
+        <div style="display:flex; align-items:center; gap:10px; margin-bottom:4px;">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path d="M13 2L3 14H12L11 22L21 10H12L13 2Z" stroke="#1D4ED8" stroke-width="2.2"
+                      stroke-linecap="round" stroke-linejoin="round" fill="#E0E7FF"/>
+            </svg>
+            <span style="font-size:1.55rem; font-weight:700; color:#0F172A; letter-spacing:-0.02em;">
+                UPPCL Billing Analytics
+            </span>
+        </div>
+        """
+    )
+with h_col2:
+    render_html(
+        f"""
+        <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; margin-top:4px;">
+            <span style="background:#EFF6FF; color:#1D4ED8; font-weight:600; font-size:12px;
+                         padding:4px 12px; border-radius:9999px; border:1px solid #BFDBFE;">
+                {html.escape(CONFIG.billing_period_label)}
+            </span>
+        </div>
+        """
+    )
+
+# Gate: Do NOT silently scan or import any hard-coded path (Rule #15.1)
+if "confirmed_data_dir" not in st.session_state:
+    st.markdown("### Select Data Sources to Begin (Rule #15)")
+    st.caption(
+        "No folder or file is imported automatically. Please select your master data folder "
+        "and optional division mapping workbook, then click **Confirm & Load Data Sources**."
+    )
+    with st.container(border=True):
+        _render_source_selector_controls("main")
+    st.stop()
+
+active_data_dir: str = st.session_state["confirmed_data_dir"]
+active_mapping_path: str = st.session_state.get("confirmed_mapping_path", "")
+catalog_df: pd.DataFrame = st.session_state["confirmed_catalog_df"]
 
 if "duckdb_con" not in st.session_state or st.session_state.get("duckdb_con_ver") != 2:
     if "duckdb_con" in st.session_state:
@@ -331,7 +495,12 @@ if "duckdb_con" not in st.session_state or st.session_state.get("duckdb_con_ver"
         except Exception:
             pass
     con = get_duckdb_connection(db_path=":memory:")
-    mapping_count = register_division_mapping(con, CONFIG.mapping_file_path, config=CONFIG)
+    mapping_count = register_division_mapping(con, active_mapping_path, config=CONFIG) if active_mapping_path else 0
+    if not active_mapping_path:
+        con.execute(
+            "CREATE OR REPLACE TABLE div_map "
+            "(DIV_CODE VARCHAR, DIVISION_NAME VARCHAR, CIRCLE_NAME VARCHAR, ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)"
+        )
     st.session_state["duckdb_con"] = con
     st.session_state["duckdb_con_ver"] = 2
     st.session_state["mapping_count"] = mapping_count
@@ -565,38 +734,20 @@ def reset_all_filters_only(filter_fields: Sequence[str]) -> None:
     st.session_state.pop("custom_predicate_input", None)
 
 
-# ----------------- 1. COMPACT HEADER BAR -----------------
-h_col1, h_col2 = st.columns([3, 1])
-
-with h_col1:
-    render_html(
-        """
-        <div style="display:flex; align-items:center; gap:10px; margin-bottom:4px;">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <path d="M13 2L3 14H12L11 22L21 10H12L13 2Z" stroke="#1D4ED8" stroke-width="2.2"
-                      stroke-linecap="round" stroke-linejoin="round" fill="#E0E7FF"/>
-            </svg>
-            <span style="font-size:1.55rem; font-weight:700; color:#0F172A; letter-spacing:-0.02em;">
-                UPPCL Billing Analytics
-            </span>
-        </div>
-        """
+# ----------------- 1. DATASET INFO BAR (RULE #15 AUDIT TRANSPARENCY) -----------------
+_info_l, _info_r = st.columns([3, 1])
+with _info_l:
+    _map_label = f"`{active_mapping_path}`" if active_mapping_path else "Skipped (raw columns only)"
+    st.caption(
+        f"**Selected folder:** `{active_data_dir}` &nbsp;|&nbsp; "
+        f"**Mapping:** {_map_label} &nbsp;|&nbsp; "
+        f"**Files:** {format_in(len(catalog_df))}"
     )
-
-with h_col2:
-    render_html(
-        f"""
-        <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; margin-top:4px;">
-            <span style="background:#EFF6FF; color:#1D4ED8; font-weight:600; font-size:12px;
-                         padding:4px 12px; border-radius:9999px; border:1px solid #BFDBFE;">
-                {html.escape(CONFIG.billing_period_label)}
-            </span>
-        </div>
-        """
-    )
+with _info_r:
     with st.popover("Dataset info", use_container_width=True):
         st.markdown("**Dataset & Engine Details**")
-        st.caption(f"Source directory: `{CONFIG.master_data_dir}`")
+        st.caption(f"Source directory: `{active_data_dir}`")
+        st.caption(f"Mapping workbook: `{active_mapping_path or 'Skipped'}`")
         st.caption(f"Total files found: {format_in(len(catalog_df))}")
         st.caption(
             f"Source columns: {format_in(len(source_cols))} "
@@ -616,16 +767,17 @@ with h_col2:
         )
         st.caption("Policy: Pure authentic portal data (Zero synthetic values)")
 
-if catalog_df.empty:
-    st.error(
-        f"No master billing files matching `{CONFIG.file_glob_pattern}` were found in "
-        f"`{CONFIG.master_data_dir}`. Set `MASTER_DATA_DIR` environment variable or check the folder."
-    )
-    st.stop()
-
-
-# ----------------- SIDEBAR: SCOPE & PRUNING ONLY -----------------
+# ----------------- SIDEBAR: DATA SOURCE AUDIT & SCOPE -----------------
 with st.sidebar:
+    st.markdown("### Data Sources")
+    st.caption(f"Folder: `{active_data_dir}`")
+    st.caption(f"Mapping: `{active_mapping_path or 'Skipped'}`")
+    if st.button("Change Data Sources", use_container_width=True):
+        _clear_loaded_data_state()
+        for _k in ("confirmed_data_dir", "confirmed_mapping_path", "confirmed_skip_mapping", "confirmed_catalog_df"):
+            st.session_state.pop(_k, None)
+        st.rerun()
+    st.markdown("---")
     st.markdown("### Scope & Filters")
 
     all_discoms = sorted(catalog_df["discom"].unique().tolist())
@@ -852,6 +1004,7 @@ if selected_filter_fields:
                     avail_opts = cached_distinct_values(
                         files_sig=files_sig,
                         file_tuple=file_tuple,
+                        mapping_path=active_mapping_path,
                         target_field=f_field,
                         other_filters_json=json.dumps(other_filters, sort_keys=True),
                         custom_predicate=custom_pred,

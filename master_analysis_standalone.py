@@ -270,21 +270,123 @@ def scan_files(
     div_set = {d.strip().upper() for d in divisions if d.strip()}
 
     matched: List[str] = []
-    for path in sorted(root.glob(DEFAULT_GLOB)):
-        if not path.is_file():
-            continue
-        parent_u = path.parent.name.upper()
-        if discom_set and parent_u not in discom_set:
-            continue
-        if div_set:
-            m = re.search(r"(DIV\d+)", path.name, re.IGNORECASE)
-            dcode = m.group(1).upper() if m else ""
-            if dcode not in div_set:
+    candidate_patterns = [DEFAULT_GLOB]
+    if DEFAULT_GLOB != "*.csv.gz":
+        candidate_patterns.append("*.csv.gz")
+    candidate_patterns.append("*.csv")
+    for pat in candidate_patterns:
+        for path in sorted(root.glob(pat)):
+            if not path.is_file():
                 continue
-        matched.append(str(path).replace("\\", "/"))
+            parent_u = path.parent.name.upper()
+            if discom_set and parent_u not in discom_set:
+                continue
+            if div_set:
+                m = re.search(r"(DIV\d+)", path.name, re.IGNORECASE)
+                dcode = m.group(1).upper() if m else ""
+                if dcode not in div_set:
+                    continue
+            matched.append(str(path).replace("\\", "/"))
+        if matched:
+            break
     if limit_files and limit_files > 0:
         matched = matched[:limit_files]
     return matched
+
+
+# ----------------- RULE #15: INTERACTIVE FOLDER / FILE SELECTION -----------------
+def _try_tk_dialog(mode: str, title: str, initial_dir: str = "") -> Optional[str]:
+    """Opens a native topmost tkinter picker; returns path, '' on cancel, or None if headless/unavailable."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        if mode == "dir":
+            chosen = filedialog.askdirectory(title=title, initialdir=initial_dir if (initial_dir and os.path.isdir(initial_dir)) else None)
+        else:
+            init = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else (
+                os.path.dirname(initial_dir) if (initial_dir and os.path.exists(initial_dir)) else None
+            )
+            chosen = filedialog.askopenfilename(
+                title=title,
+                initialdir=init,
+                filetypes=[("Excel Workbooks", "*.xlsx *.xls *.xlsm"), ("All Files", "*.*")],
+            )
+        root.destroy()
+        return (chosen or "").strip()
+    except Exception:
+        return None
+
+
+def prompt_for_input_folder(
+    discoms: Sequence[str],
+    divisions: Sequence[str],
+    limit_files: Optional[int],
+    allow_gui: bool = True,
+) -> Optional[Tuple[str, List[str]]]:
+    """Interactively asks the user to select the master data folder (Rule #15)."""
+    print(f"[INPUT REQUIRED] Select the master data folder (suggested: {DEFAULT_INPUT_DIR})")
+    while True:
+        chosen: Optional[str] = None
+        if allow_gui and sys.stdin.isatty():
+            chosen = _try_tk_dialog("dir", "Select Master Data Folder", DEFAULT_INPUT_DIR)
+        if chosen is None:
+            try:
+                chosen = input("Enter master data folder path (blank to cancel): ").strip().strip('"').strip("'")
+            except EOFError:
+                return None
+        if not chosen:
+            print("[CANCELLED] No master data folder selected. Exiting without importing data.")
+            return None
+        p = Path(chosen)
+        if not p.exists() or not p.is_dir():
+            print(f"[INVALID] Folder does not exist or is not a directory: {chosen}")
+            if not sys.stdin.isatty():
+                return None
+            continue
+        files = scan_files(str(p), discoms, divisions, limit_files)
+        if not files:
+            print(f"[INVALID] No matching CSV/CSV.GZ files found in: {chosen}")
+            if not sys.stdin.isatty():
+                return None
+            continue
+        return str(p), files
+
+
+def prompt_for_mapping_file(allow_gui: bool = True) -> Optional[str]:
+    """
+    Interactively asks the user for the division mapping workbook (Rule #15).
+    Returns path string, '' to skip mapping explicitly, or None on cancel.
+    """
+    print(f"[INPUT REQUIRED] Select division mapping Excel workbook (suggested: {DEFAULT_MAPPING_FILE})")
+    print("                 Cancel dialog or press Enter to skip mapping (raw columns only).")
+    while True:
+        chosen: Optional[str] = None
+        if allow_gui and sys.stdin.isatty():
+            chosen = _try_tk_dialog("file", "Select Division Mapping Workbook (Cancel to Skip)", DEFAULT_MAPPING_FILE)
+        if chosen is None:
+            try:
+                chosen = input("Enter mapping workbook .xlsx path (blank to skip): ").strip().strip('"').strip("'")
+            except EOFError:
+                return ""
+        if not chosen:
+            print("[INFO] Division mapping skipped; using raw source columns only.")
+            return ""
+        p = Path(chosen)
+        if not p.exists() or not p.is_file():
+            print(f"[INVALID] Mapping file does not exist: {chosen}")
+            if not sys.stdin.isatty():
+                return None
+            continue
+        if p.suffix.lower() not in {".xlsx", ".xls", ".xlsm"}:
+            print(f"[INVALID] Unsupported extension '{p.suffix}'. Expected .xlsx, .xls, or .xlsm.")
+            if not sys.stdin.isatty():
+                return None
+            continue
+        return str(p)
 
 
 def parse_filters(raw_filters: Sequence[str]) -> List[Dict[str, Any]]:
@@ -608,8 +710,10 @@ def compute_dynamic_limits(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="UPPCL Master Billing Dynamic Pivot (Standalone CLI)")
-    parser.add_argument("--input", default=DEFAULT_INPUT_DIR, help="Path to master data directory")
-    parser.add_argument("--mapping", default=DEFAULT_MAPPING_FILE, help="Path to UPPCL Division Code Mapping.xlsx")
+    parser.add_argument("--input", default="", help="Path to master data directory (prompts interactively if omitted)")
+    parser.add_argument("--mapping", default="", help="Path to division mapping .xlsx (prompts interactively if omitted)")
+    parser.add_argument("--no-mapping", action="store_true", help="Skip division mapping workbook (raw columns only)")
+    parser.add_argument("--no-gui", action="store_true", help="Force CMD text-input prompts instead of OS picker dialogs")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT_DIR), help="Output directory (default: ./output)")
     parser.add_argument("--discom", default="", help="Comma-separated DISCOMs (e.g. KESCO,MVVNL)")
     parser.add_argument("--division", default="", help="Comma-separated DIV_CODE values")
@@ -638,11 +742,39 @@ def main() -> int:
     val_specs = parse_values(args.values)
     filters = parse_filters(args.filter)
 
-    files = scan_files(args.input, discoms, divisions, args.limit_files or None)
-    if not files:
-        print(f"[ERROR] No files matched in {args.input}", file=sys.stderr)
-        return 1
+    allow_gui = not args.no_gui
 
+    # Rule #15: Never silently auto-import a hard-coded folder path
+    if args.input.strip():
+        selected_input = args.input.strip().strip('"').strip("'")
+        if not os.path.isdir(selected_input):
+            print(f"[ERROR] Specified --input folder does not exist: {selected_input}", file=sys.stderr)
+            return 1
+        files = scan_files(selected_input, discoms, divisions, args.limit_files or None)
+        if not files:
+            print(f"[ERROR] No matching CSV/CSV.GZ files found in: {selected_input}", file=sys.stderr)
+            return 1
+    else:
+        picked_res = prompt_for_input_folder(discoms, divisions, args.limit_files or None, allow_gui=allow_gui)
+        if picked_res is None:
+            return 0
+        selected_input, files = picked_res
+
+    # Rule #15: Ask for mapping workbook unless explicitly passed or skipped
+    if args.no_mapping:
+        selected_mapping = ""
+    elif args.mapping.strip():
+        selected_mapping = args.mapping.strip().strip('"').strip("'")
+        if not os.path.isfile(selected_mapping):
+            print(f"[ERROR] Specified --mapping file does not exist: {selected_mapping}", file=sys.stderr)
+            return 1
+    else:
+        picked_map = prompt_for_mapping_file(allow_gui=allow_gui)
+        if picked_map is None:
+            return 0
+        selected_mapping = picked_map
+
+    total_mb = sum(os.path.getsize(f) for f in files) / (1024 * 1024)
     spill_dir = args.temp_dir.strip() or os.getenv("DUCKDB_TEMP_DIR") or str(out_dir / ".duckdb_tmp")
     Path(spill_dir).mkdir(parents=True, exist_ok=True)
     limits = compute_dynamic_limits(
@@ -652,7 +784,9 @@ def main() -> int:
         max_temp_override=args.max_temp_size.strip() or None,
     )
     print(
-        f"[INFO] Files in scope: {format_in(len(files))} | Output dir: {out_dir}\n"
+        f"[AUDIT] Selected folder: {selected_input}\n"
+        f"[AUDIT] Selected mapping: {selected_mapping or 'Skipped (raw columns only)'}\n"
+        f"[AUDIT] Files in scope: {format_in(len(files))} ({format_in(total_mb, 2)} MB) | Output dir: {out_dir}\n"
         f"[INFO] Host: {limits['cpus']} cores, {limits['avail_ram_gib']:.1f}/{limits['total_ram_gib']:.1f} GiB RAM free, "
         f"{limits['free_disk_gib']:.1f} GiB disk free -> DuckDB: threads={limits['threads']}, "
         f"memory_limit={limits['memory_limit']}, max_temp={limits['max_temp_size']}"
@@ -666,7 +800,12 @@ def main() -> int:
     con.execute("SET enable_external_file_cache = false;")
     con.execute("SET preserve_insertion_order = false;")
 
-    mapped = register_mapping(con, args.mapping)
+    mapped = register_mapping(con, selected_mapping) if selected_mapping else 0
+    if not selected_mapping:
+        con.execute(
+            "CREATE OR REPLACE TABLE div_map "
+            "(DIV_CODE VARCHAR, DIVISION_NAME VARCHAR, CIRCLE_NAME VARCHAR, ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)"
+        )
     print(f"[INFO] Division mappings loaded: {format_in(mapped)}")
 
     used_fields = {f.upper() for f in row_fields + ([col_field] if col_field else [])}

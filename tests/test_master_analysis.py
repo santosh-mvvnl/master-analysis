@@ -189,7 +189,7 @@ def test_standalone_script_cli_end_to_end(sample_env):
             sys.executable,
             str(script),
             "--input", str(data_dir),
-            "--mapping", str(tmp / "nonexistent_mapping.xlsx"),
+            "--no-mapping",
             "--output", str(out_dir),
             "--rows", "DISCOM,SUPPLY_TYPE",
             "--values", "ACCT_ID:COUNT,BILLED_AMOUNT:SUM",
@@ -203,6 +203,22 @@ def test_standalone_script_cli_end_to_end(sample_env):
     assert "[PARITY OK]" in proc.stdout
     assert list(out_dir.glob("master_pivot_summary_*.xlsx"))
     assert list(out_dir.glob("master_detail_list_*.csv"))
+
+    # Rule #15: nonexistent explicit --mapping must fail cleanly
+    bad_map = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--input", str(data_dir),
+            "--mapping", str(tmp / "nonexistent_mapping.xlsx"),
+            "--output", str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_map.returncode == 1
+    assert "does not exist" in bad_map.stderr
 
 
 def test_dynamic_resources_and_spill_settings(tmp_path: Path, monkeypatch):
@@ -258,3 +274,89 @@ def test_batched_pivot_matches_single_pass_exact_parity(sample_env):
         rtol=1e-9,
         atol=1e-9,
     )
+
+
+def test_rule15_source_and_mapping_validators(sample_env):
+    _con, data_dir, files, tmp = sample_env
+    # Missing folder
+    ok, err, df = dpe.validate_source_folder(str(tmp / "missing_dir"))
+    assert ok is False and "does not exist" in err and df.empty
+    # File instead of folder
+    ok, err, _ = dpe.validate_source_folder(files[0])
+    assert ok is False and "not a folder" in err
+    # Empty folder
+    empty_dir = tmp / "empty_dir"
+    empty_dir.mkdir()
+    ok, err, _ = dpe.validate_source_folder(str(empty_dir))
+    assert ok is False and "No readable" in err
+    # Valid nested folder
+    ok, err, cat_df = dpe.validate_source_folder(str(data_dir))
+    assert ok is True and err == "" and len(cat_df) == 2
+
+    # Mapping file validation
+    ok, err = dpe.validate_mapping_file("")
+    assert ok is False
+    bad_ext = tmp / "map.txt"
+    bad_ext.write_text("x", encoding="utf-8")
+    ok, err = dpe.validate_mapping_file(str(bad_ext))
+    assert ok is False and "Unsupported" in err
+
+
+def test_rule15_standalone_cancel_and_interactive_cmd(sample_env):
+    _con, data_dir, _files, tmp = sample_env
+    script = PROJECT_ROOT / "master_analysis_standalone.py"
+    out_dir = tmp / "interactive_out"
+
+    # Blank input cancels cleanly without importing any hard-coded path
+    cancel = subprocess.run(
+        [sys.executable, str(script), "--no-gui", "--output", str(out_dir)],
+        input="\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cancel.returncode == 0
+    assert "[CANCELLED]" in cancel.stdout
+    assert not list(out_dir.glob("master_pivot_summary_*.xlsx"))
+
+    # Interactive CMD fallback accepts selected folder + blank mapping (skip)
+    run_ok = subprocess.run(
+        [
+            sys.executable, str(script), "--no-gui",
+            "--output", str(out_dir),
+            "--rows", "DISCOM",
+            "--values", "ACCT_ID:COUNT",
+            "--format", "csv",
+        ],
+        input=f"{data_dir}\n\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_ok.returncode == 0, f"STDOUT:\n{run_ok.stdout}\nSTDERR:\n{run_ok.stderr}"
+    assert "[AUDIT] Selected folder:" in run_ok.stdout
+    assert "[PARITY OK]" in run_ok.stdout
+    assert list(out_dir.glob("master_detail_list_*.csv"))
+
+
+def test_rule15_standalone_explicit_cli_no_mapping(sample_env):
+    _con, data_dir, _files, tmp = sample_env
+    script = PROJECT_ROOT / "master_analysis_standalone.py"
+    out_dir = tmp / "nomap_out"
+    proc = subprocess.run(
+        [
+            sys.executable, str(script),
+            "--input", str(data_dir),
+            "--no-mapping",
+            "--output", str(out_dir),
+            "--rows", "DISCOM",
+            "--values", "ACCT_ID:COUNT",
+            "--format", "csv",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "Skipped (raw columns only)" in proc.stdout
+    assert "[PARITY OK]" in proc.stdout

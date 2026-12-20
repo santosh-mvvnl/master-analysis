@@ -637,6 +637,7 @@ def export_summary_xlsx(
     row_fields: Sequence[str],
     is_2d: bool,
     detail_link_target: Optional[Path] = None,
+    row_links: Optional[Dict[int, Path]] = None,
 ) -> float:
     t0 = time.perf_counter()
     count_cols = {s["label"] for s in val_specs if "COUNT" in s["agg"].upper()}
@@ -675,7 +676,7 @@ def export_summary_xlsx(
         c.font, c.fill, c.border = hdr_font, hdr_fill, thin
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-    for row in df.itertuples(index=False, name=None):
+    for row_idx, row in enumerate(df.itertuples(index=False, name=None)):
         ws.append([sanitize_xml(v) for v in row])
         r_idx = ws.max_row
         for ci, val in enumerate(row, 1):
@@ -686,6 +687,10 @@ def export_summary_xlsx(
                 cell.number_format = "#,##,##0" if (isinstance(val, (int, np.integer)) or cols[ci - 1] in count_cols) else "#,##,##0.00"
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
+        if row_links and row_idx in row_links:
+            rl_cell = ws.cell(row=r_idx, column=1)
+            rl_cell.hyperlink = row_links[row_idx].resolve().as_uri()
+            rl_cell.font = Font(name="Calibri", size=11, bold=True, color="1D4ED8", underline="single")
 
     # Grand total row
     gt_vals: List[Any] = []
@@ -905,6 +910,8 @@ def main() -> int:
     parser.add_argument("--filter", action="append", default=[], help="Repeatable filter FIELD=VAL1,VAL2")
     parser.add_argument("--where", default="", help="Optional read-only SQL WHERE predicate")
     parser.add_argument("--ask", default="", help="Natural language criteria & result request (auto-generates SQL)")
+    parser.add_argument("--no-nl", action="store_true", help="Skip interactive natural language prompt")
+    parser.add_argument("--split-csv", action="store_true", help="Also export separate consumer-wise CSV per summary group")
     parser.add_argument("--format", default="csv", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format (default: consumer-wise csv)")
     parser.add_argument("--skip-list", action="store_true", help="Export summary file only")
     parser.add_argument("--threads", type=int, default=0, help="Override DuckDB threads (0 = dynamic)")
@@ -1012,13 +1019,43 @@ def main() -> int:
     files = nonempty_files
 
     files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
+    ask_prompt = args.ask.strip()
+    explicit_pivot_flags = {"--ask", "--rows", "--col", "--values", "--filter", "--where"}
+    has_explicit_pivot = any(a.split("=", 1)[0] in explicit_pivot_flags for a in sys.argv[1:])
+    interactive_nl = False
+
+    if not ask_prompt and not args.no_nl and not has_explicit_pivot:
+        interactive_nl = True
+        print("\n[NATURAL LANGUAGE] Describe your criteria & summary (e.g. DISCOM wise count of consumers where load kw >= 5 and OPR_FLG is Y)")
+        try:
+            nl_entered = input("Enter natural language prompt (or press Enter for default pivot DISCOM, SUPPLY_TYPE): ").strip()
+        except EOFError:
+            nl_entered = ""
+        if nl_entered:
+            ask_prompt = nl_entered
+
+    if interactive_nl and not args.skip_list:
+        try:
+            ans_list = input("Export consumer-wise CSV list file? [Y/n]: ").strip().lower()
+        except EOFError:
+            ans_list = "y"
+        if ans_list in {"n", "no"}:
+            args.skip_list = True
+        elif not args.split_csv:
+            try:
+                ans_split = input("Also export separate consumer-wise CSV per summary group? [y/N]: ").strip().lower()
+            except EOFError:
+                ans_split = "n"
+            if ans_split in {"y", "yes"}:
+                args.split_csv = True
+
     ask_limit: Optional[int] = None
-    if args.ask.strip():
+    if ask_prompt:
         desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') LIMIT 0").fetchall()]
         avail_cols = list(dict.fromkeys(ALL_DERIVED_COLUMNS + desc_cols))
-        row_fields, col_field, val_specs, nl_filters, ask_limit = parse_nl_cli(args.ask, avail_cols)
+        row_fields, col_field, val_specs, nl_filters, ask_limit = parse_nl_cli(ask_prompt, avail_cols)
         filters = list(filters) + nl_filters
-        print(f"[NL] Prompt: {args.ask.strip()}")
+        print(f"[NL] Prompt: {ask_prompt}")
         print(f"[NL] Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
 
     used_fields = {f.upper() for f in row_fields + ([col_field] if col_field else [])}
@@ -1056,7 +1093,7 @@ def main() -> int:
         f"SELECT {', '.join(select_parts)}\n{from_sql}{where_sql}\n"
         f"GROUP BY {', '.join(group_parts)}\n{order_sql}"
     )
-    if args.ask.strip():
+    if ask_prompt:
         print(f"[SQL]\n{inline_params(pivot_sql, params)}")
 
     t_q = time.perf_counter()
@@ -1067,8 +1104,25 @@ def main() -> int:
     expected_rows = int(con.execute(f"SELECT COUNT(*) {from_sql}{where_sql}", params).fetchone()[0])
     print(f"[INFO] Pivot query complete in {q_elapsed:.2f}s | Source rows: {format_in(expected_rows)} | Groups: {format_in(len(raw_df))}")
 
-    # Export Detailed List first so Summary .xlsx can embed a live clickable hyperlink
+    # Reshape summary early so both Summary CSV and per-group CSV lists stay 100% consistent
+    if col_field and not raw_df.empty:
+        v0 = val_specs[0]
+        pt = pd.pivot_table(raw_df, index=row_fields, columns=col_field, values=v0["alias"], aggfunc="sum", fill_value=0)
+        pt.columns = [str(c) for c in pt.columns]
+        pt["Grand Total"] = pt.sum(axis=1)
+        summary_df = pt.reset_index()
+    else:
+        summary_df = raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs})
+
+    # Always export Summary CSV alongside Excel Summary
+    summary_csv_path = out_dir / f"master_pivot_summary_{stamp}.csv"
+    t_sc = time.perf_counter()
+    summary_df.to_csv(summary_csv_path, index=False, encoding="utf-8")
+    print(f"[SUMMARY CSV] Exported {format_in(len(summary_df))} group(s) -> {summary_csv_path} ({time.perf_counter() - t_sc:.2f}s)")
+
+    # Export Detailed List first so Summary .xlsx can embed live clickable hyperlinks
     list_path: Optional[Path] = None
+    row_links: Dict[int, Path] = {}
     if not args.skip_list:
         detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
         derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in ALL_DERIVED_COLUMNS)
@@ -1093,19 +1147,43 @@ def main() -> int:
             f"({l_elapsed:.2f}s) | {status}"
         )
 
-    # Reshape & export Summary (with clickable hyperlink to Detail List)
-    if col_field and not raw_df.empty:
-        v0 = val_specs[0]
-        pt = pd.pivot_table(raw_df, index=row_fields, columns=col_field, values=v0["alias"], aggfunc="sum", fill_value=0)
-        pt.columns = [str(c) for c in pt.columns]
-        pt["Grand Total"] = pt.sum(axis=1)
-        summary_df = pt.reset_index()
+        # Optional per-group consumer-wise CSV files (--split-csv or interactive yes)
+        if args.split_csv and not summary_df.empty and row_fields:
+            groups_dir = out_dir / f"groups_{stamp}"
+            groups_dir.mkdir(parents=True, exist_ok=True)
+            cnt_col = next((s["label"] for s in val_specs if s["agg"] == "COUNT" and s["label"] in summary_df.columns), None)
+            print(f"[SPLIT CSV] Exporting {format_in(len(summary_df))} group CSV file(s) -> {groups_dir}")
+            for row_idx, row_dict in enumerate(summary_df.to_dict(orient="records")):
+                grp_filters = list(filters) + [{"field": rf, "op": "=", "value": str(row_dict[rf])} for rf in row_fields]
+                grp_where, grp_params = build_where(grp_filters, args.where or None)
+                grp_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{grp_where}"
+                raw_stem = "_".join(str(row_dict[rf]) for rf in row_fields)
+                safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_stem).strip("._-")[:90] or f"group_{row_idx + 1}"
+                tmp_grp = groups_dir / f"{safe_stem}.csv"
+                g_rows, g_elapsed = export_detail_csv(con, grp_sql, grp_params, tmp_grp, compress_gzip=False)
+                final_grp = groups_dir / f"{safe_stem}_{g_rows}_consumers.csv"
+                if final_grp.exists():
+                    final_grp.unlink()
+                tmp_grp.rename(final_grp)
+                row_links[row_idx] = final_grp
+                if cnt_col is not None:
+                    exp_g = int(round(float(row_dict[cnt_col])))
+                    g_status = "[PARITY OK]" if g_rows == exp_g else "[PARITY MISMATCH]"
+                    print(f"  {g_status} {final_grp.name} ({format_in(g_rows)} rows, {g_elapsed:.2f}s)")
+                else:
+                    print(f"  [LIST] {final_grp.name} ({format_in(g_rows)} rows, {g_elapsed:.2f}s)")
     else:
-        summary_df = raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs})
+        print("[LIST] Skipped consumer-wise list export per user selection.")
 
     summary_path = out_dir / f"master_pivot_summary_{stamp}.xlsx"
     s_elapsed = export_summary_xlsx(
-        summary_df, summary_path, val_specs, row_fields, is_2d=bool(col_field), detail_link_target=list_path
+        summary_df,
+        summary_path,
+        val_specs,
+        row_fields,
+        is_2d=bool(col_field),
+        detail_link_target=list_path,
+        row_links=row_links or None,
     )
     print(f"[SUMMARY] Exported {format_in(len(summary_df))} group(s) -> {summary_path} ({s_elapsed:.2f}s)")
 

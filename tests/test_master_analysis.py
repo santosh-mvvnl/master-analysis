@@ -682,3 +682,52 @@ def test_parse_sql_notes_flat_strings_and_single_pass_download(sample_env):
         assert int(resp_zero.headers.get("X-Row-Count")) == 0
         body_zero = resp_zero.read().decode("utf-8")
     assert len([ln for ln in body_zero.splitlines() if ln.strip()]) - 1 == 0
+
+
+def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
+    """Verify standalone script prompts for NL query + Yes/No CSV list & per-group split CSVs."""
+    _con, data_dir, _files, tmp = sample_env
+    script = PROJECT_ROOT / "master_analysis_standalone.py"
+
+    # Case 1: NL prompt + Yes (list) + Yes (per-group split CSVs)
+    out_yes = tmp / "standalone_nl_yes"
+    proc_yes = subprocess.run(
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_yes)],
+        input="DISCOM wise count of consumers where OPR_FLG is Y\ny\ny\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_yes.returncode == 0, f"STDOUT:\n{proc_yes.stdout}\nSTDERR:\n{proc_yes.stderr}"
+    assert "[NL] Prompt: DISCOM wise count of consumers where OPR_FLG is Y" in proc_yes.stdout
+    assert "[SQL]" in proc_yes.stdout
+    assert "[SUMMARY CSV]" in proc_yes.stdout
+    assert "[SPLIT CSV]" in proc_yes.stdout
+    assert "[PARITY OK]" in proc_yes.stdout
+    assert list(out_yes.glob("master_pivot_summary_*.csv"))
+    assert list(out_yes.glob("master_detail_list_*.csv"))
+    grp_csvs = list(out_yes.glob("groups_*/*_consumers.csv"))
+    assert len(grp_csvs) >= 1
+    summaries = list(out_yes.glob("master_pivot_summary_*.xlsx"))
+    assert summaries
+    wb = openpyxl.load_workbook(summaries[0])
+    ws = wb.active
+    data_row_links = [ws.cell(row=5, column=1).hyperlink]
+    wb.close()
+    assert data_row_links[0] is not None
+
+    # Case 2: NL prompt + No (skip consumer-wise CSV list)
+    out_no = tmp / "standalone_nl_no"
+    proc_no = subprocess.run(
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_no)],
+        input="DISCOM wise count of consumers where OPR_FLG is Y\nn\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_no.returncode == 0, f"STDOUT:\n{proc_no.stdout}\nSTDERR:\n{proc_no.stderr}"
+    assert "[SUMMARY CSV]" in proc_no.stdout
+    assert "Skipped consumer-wise list export" in proc_no.stdout
+    assert list(out_no.glob("master_pivot_summary_*.csv"))
+    assert list(out_no.glob("master_pivot_summary_*.xlsx"))
+    assert not list(out_no.glob("master_detail_list_*.csv"))

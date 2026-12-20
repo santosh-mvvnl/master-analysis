@@ -985,6 +985,27 @@ def main() -> int:
         )
     print(f"[INFO] Division mappings loaded: {format_in(mapped)}")
 
+    def _is_nonempty_csv(fp: str) -> bool:
+        try:
+            sz = os.path.getsize(fp)
+            if sz == 0:
+                return False
+            if fp.lower().endswith(".gz") and sz <= 1024:
+                with gzip.open(fp, "rb") as fh:
+                    return len(fh.read(1)) > 0
+            return True
+        except OSError:
+            return True
+
+    nonempty_files = [f for f in files if _is_nonempty_csv(f)]
+    skipped_empty = len(files) - len(nonempty_files)
+    if skipped_empty:
+        print(f"[INFO] Skipped {format_in(skipped_empty)} empty 0-row file(s) from scan.")
+    if not nonempty_files:
+        print("[ERROR] No non-empty master data files remain in scope.")
+        return 1
+    files = nonempty_files
+
     files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
     ask_limit: Optional[int] = None
     if args.ask.strip():

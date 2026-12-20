@@ -418,12 +418,60 @@ def _field_expr(f_name: str, config: AppConfig = CONFIG) -> str:
     return f"COALESCE(NULLIF(TRIM(d.{quote_ident(f_name)}), ''), {missing_lit})"
 
 
+_NONEMPTY_FILE_CACHE: Dict[Tuple[str, int, int], bool] = {}
+
+
+def filter_nonempty_files(file_list: Sequence[str]) -> Tuple[List[str], int]:
+    """
+    Filters out genuinely empty (0-byte content) CSV / CSV.GZ files using a fast
+    `(path, size, mtime_ns)` cache so DuckDB never hits false `Schema mismatch`
+    errors or OOMs from `union_by_name=true` across hundreds of files.
+    Any file > 1 KiB or unreadable is kept untouched so DuckDB reports real errors.
+    Returns `(nonempty_files, skipped_empty_count)`.
+    """
+    kept: List[str] = []
+    skipped = 0
+    for f in file_list:
+        try:
+            st_info = os.stat(f)
+            cache_key = (f, st_info.st_size, st_info.st_mtime_ns)
+            cached = _NONEMPTY_FILE_CACHE.get(cache_key)
+            if cached is not None:
+                if cached:
+                    kept.append(f)
+                else:
+                    skipped += 1
+                continue
+
+            if st_info.st_size == 0:
+                nonempty = False
+            elif f.lower().endswith(".gz") and st_info.st_size <= 1024:
+                with gzip.open(f, "rb") as fh:
+                    nonempty = len(fh.read(1)) > 0
+            else:
+                nonempty = True
+
+            if len(_NONEMPTY_FILE_CACHE) > 20_000:
+                _NONEMPTY_FILE_CACHE.clear()
+            _NONEMPTY_FILE_CACHE[cache_key] = nonempty
+            if nonempty:
+                kept.append(f)
+            else:
+                skipped += 1
+        except OSError:
+            kept.append(f)
+    return kept, skipped
+
+
 def _build_files_from_clause(
     file_list: Sequence[str],
     needs_admin_join: bool,
     union_by_name: bool = False,
 ) -> str:
-    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in file_list)
+    nonempty, _skipped = filter_nonempty_files(file_list)
+    if not nonempty:
+        raise ValueError("No non-empty master data files remain in scope.")
+    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in nonempty)
     union_opt = ", union_by_name=true" if union_by_name else ""
     clause = f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d"
     if needs_admin_join:
@@ -435,7 +483,14 @@ def _is_schema_mismatch_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
         tok in msg
-        for tok in ("number of columns", "union_by_name", "column count", "not found in from clause", "does not have a column")
+        for tok in (
+            "schema mismatch",
+            "number of columns",
+            "union_by_name",
+            "column count",
+            "not found in from clause",
+            "does not have a column",
+        )
     )
 
 
@@ -1469,7 +1524,12 @@ def register_master_data_view(
     """
     if not file_list:
         raise ValueError("No files available to register as master_data view.")
-    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in file_list)
+    nonempty_files, skipped_empty = filter_nonempty_files(file_list)
+    if skipped_empty:
+        logger.info("Skipped %d empty 0-row file(s) while registering master_data view.", skipped_empty)
+    if not nonempty_files:
+        raise ValueError("No non-empty master data files remain in scope.")
+    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in nonempty_files)
     union_opt = ", union_by_name=true" if union_by_name else ""
     try:
         src_cols = {
@@ -1480,9 +1540,19 @@ def register_master_data_view(
         }
     except Exception as exc:
         if not union_by_name and _is_schema_mismatch_error(exc):
-            register_master_data_view(con, file_list, has_mapping=has_mapping, union_by_name=True)
+            register_master_data_view(con, nonempty_files, has_mapping=has_mapping, union_by_name=True)
             return
-        src_cols = set()
+        logger.warning("Full DESCRIBE failed (%s); probing first non-empty file for schema.", exc)
+        try:
+            first_esc = escape_sql_literal(nonempty_files[0].replace("\\", "/"))
+            src_cols = {
+                str(r[0]).upper()
+                for r in con.execute(
+                    f"DESCRIBE SELECT * FROM read_csv_auto([{first_esc}], all_varchar=true, quote='\"', escape='\"') LIMIT 0"
+                ).fetchall()
+            }
+        except Exception:
+            src_cols = set()
 
     has_load_kw = {"LOAD", "LOAD_UNIT"}.issubset(src_cols)
     load_kw_line = f"    {_load_kw_expr(CONFIG)} AS \"LOAD_KW\",\n" if has_load_kw else ""
@@ -1512,6 +1582,6 @@ def register_master_data_view(
         con.execute(view_sql)
     except Exception as exc:
         if not union_by_name and _is_schema_mismatch_error(exc):
-            register_master_data_view(con, file_list, has_mapping=has_mapping, union_by_name=True)
+            register_master_data_view(con, nonempty_files, has_mapping=has_mapping, union_by_name=True)
         else:
             raise

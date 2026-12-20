@@ -42,11 +42,13 @@ from duckdb_pivot_engine import (
     compute_files_signature,
     configure_logging,
     count_matching_rows,
+    _is_schema_mismatch_error,
     derive_dataset_label,
     execute_pivot_batched,
     export_pivot_to_excel,
     export_query_to_csv_native,
     export_query_to_excel_streaming,
+    filter_nonempty_files,
     format_in,
     format_metric_value,
     get_active_duckdb_settings,
@@ -1227,13 +1229,29 @@ with st.container(border=True):
                 t0_ed = time.perf_counter()
                 try:
                     with st.spinner(f"Executing edited SQL over {format_in(len(active_files))} file(s)..."):
-                        register_master_data_view(con, active_files, has_mapping=bool(active_mapping_path))
-                        ed_df = con.execute(clean_sql).df()
+                        nonempty_files, skipped_empty = filter_nonempty_files(active_files)
+                        if not nonempty_files:
+                            raise ValueError("No non-empty master data files remain in scope.")
+                        ed_df = None
+                        for use_union in (False, True):
+                            try:
+                                register_master_data_view(
+                                    con,
+                                    nonempty_files,
+                                    has_mapping=bool(active_mapping_path),
+                                    union_by_name=use_union,
+                                )
+                                ed_df = con.execute(clean_sql).df()
+                                break
+                            except Exception as run_exc:
+                                if not use_union and _is_schema_mismatch_error(run_exc):
+                                    continue
+                                raise
                         ed_elapsed = time.perf_counter() - t0_ed
                         ed_vals = normalize_value_specs(parsed_spec.value_fields) if parsed_spec.value_fields else []
                         ed_total = count_matching_rows(
                             con,
-                            file_list=active_files,
+                            file_list=nonempty_files,
                             filters=parsed_spec.filters,
                             custom_predicate=parsed_spec.custom_predicate,
                             config=CONFIG,
@@ -1247,7 +1265,8 @@ with st.container(border=True):
                         "elapsed": ed_elapsed,
                         "sql": clean_sql,
                         "params": [],
-                        "files": list(active_files),
+                        "files": list(nonempty_files),
+                        "skipped_empty": skipped_empty,
                         "mapping_path": active_mapping_path,
                         "batches": 1,
                     }
@@ -1270,6 +1289,8 @@ with st.container(border=True):
 
         if nl_spec.notes:
             st.caption(f"**Parsed ({nl_spec.parser_used}):** " + " | ".join(nl_spec.notes))
+        if nlr.get("skipped_empty", 0):
+            st.caption(f"Skipped {format_in(int(nlr['skipped_empty']))} empty 0-row file(s) from scan.")
         for w in nl_spec.warnings:
             st.warning(w)
 

@@ -585,3 +585,52 @@ def test_load_kw_derived_column_matches_mri_analysis(tmp_path: Path):
         assert any(f["field"] == "LOAD_KW" and f["op"] == ">=" and f["value"] == 5.0 for f in spec.filters)
     finally:
         con.close()
+
+
+def test_empty_gzip_files_excluded_in_edited_sql_view(tmp_path: Path):
+    """Empty 0-byte .csv.gz files must be skipped cleanly without schema mismatch or union_by_name OOM."""
+    data_dir = tmp_path / "empty_mix"
+    valid_fp = _create_sample_csv_gz(
+        data_dir / "MVVNL" / "MVVNL_DIV332542_NOV_2026.csv.gz",
+        [
+            {"ACCT_ID": "1", "DIV_CODE": "DIV332542", "LOAD": "5.0", "LOAD_UNIT": "KW", "OPR_FLG": "Y", "BILL_CYC_CD": "MRI", "BILLED_AMOUNT": "100.5", "TOTAL_OUTSTANDING": "250.25"},
+            {"ACCT_ID": "2", "DIV_CODE": "DIV332542", "LOAD": "5.0", "LOAD_UNIT": "BHP", "OPR_FLG": "Y", "BILL_CYC_CD": "HV", "BILLED_AMOUNT": "50.0", "TOTAL_OUTSTANDING": "75.0"},
+        ],
+    )
+    empty_fp = data_dir / "DVVNL" / "DVVNL_DIV211321_NOV_2026.csv.gz"
+    empty_fp.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(empty_fp, "wb"):
+        pass
+
+    kept, skipped = dpe.filter_nonempty_files([str(empty_fp), valid_fp])
+    assert skipped == 1
+    assert kept == [valid_fp]
+
+    con = dpe.get_duckdb_connection(temp_dir=str(tmp_path / "spill"))
+    try:
+        con.execute("CREATE TABLE div_map (DIV_CODE VARCHAR, DIVISION_NAME VARCHAR, CIRCLE_NAME VARCHAR, ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)")
+        dpe.register_master_data_view(con, [str(empty_fp), valid_fp], has_mapping=True)
+        sql = (
+            'SELECT "DISCOM", COUNT(*) AS "Count_of_ACCT_ID", '
+            'SUM(TRY_CAST("BILLED_AMOUNT" AS DOUBLE)) AS "Sum_of_BILLED_AMOUNT", '
+            'SUM(TRY_CAST("TOTAL_OUTSTANDING" AS DOUBLE)) AS "Sum_of_TOTAL_OUTSTANDING" '
+            'FROM master_data '
+            'WHERE TRY_CAST("LOAD_KW" AS DOUBLE) >= 5 AND "OPR_FLG" = \'Y\' AND "BILL_CYC_CD" IN (\'MRI\', \'HV\') '
+            'GROUP BY "DISCOM" ORDER BY 1'
+        )
+        df = con.execute(sql).df()
+        assert len(df) == 1
+        assert int(df.iloc[0]["Count_of_ACCT_ID"]) == 1
+        assert float(df.iloc[0]["Sum_of_BILLED_AMOUNT"]) == pytest.approx(100.5)
+        assert float(df.iloc[0]["Sum_of_TOTAL_OUTSTANDING"]) == pytest.approx(250.25)
+        assert dpe.count_matching_rows(
+            con,
+            [str(empty_fp), valid_fp],
+            filters=[
+                {"field": "LOAD_KW", "op": ">=", "value": 5},
+                {"field": "OPR_FLG", "op": "=", "value": "Y"},
+                {"field": "BILL_CYC_CD", "op": "IN", "value": ["MRI", "HV"]},
+            ],
+        ) == 1
+    finally:
+        con.close()

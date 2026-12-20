@@ -406,7 +406,7 @@ def _build_files_from_clause(
 ) -> str:
     escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in file_list)
     union_opt = ", union_by_name=true" if union_by_name else ""
-    clause = f"FROM read_csv_auto([{escaped}], all_varchar=true{union_opt}) d"
+    clause = f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d"
     if needs_admin_join:
         clause += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
     return clause
@@ -1462,14 +1462,14 @@ def register_master_data_view(
             f"    COALESCE(NULLIF(TRIM(m.\"CIRCLE_NAME\"), ''), '-') AS \"CIRCLE_NAME\",\n"
             f"    COALESCE(NULLIF(TRIM(m.\"DIVISION_NAME\"), ''), '-') AS \"DIVISION_NAME\",\n"
             f"    d.*\n"
-            f"FROM read_csv_auto([{escaped}], all_varchar=true{union_opt}) d\n"
+            f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d\n"
             f"LEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
         )
     else:
         view_sql = (
             f"CREATE OR REPLACE VIEW master_data AS\n"
             f"SELECT d.*\n"
-            f"FROM read_csv_auto([{escaped}], all_varchar=true{union_opt}) d"
+            f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d"
         )
     try:
         con.execute(view_sql)

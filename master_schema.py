@@ -258,7 +258,7 @@ def discover_master_columns(
         con = duckdb.connect(database=":memory:")
     try:
         desc = con.execute(
-            "DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true) LIMIT 0",
+            "DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true, quote='\"', escape='\"') LIMIT 0",
             [file_path.replace("\\", "/")],
         ).fetchall()
         cols = [str(row[0]).strip() for row in desc if row and row[0]]

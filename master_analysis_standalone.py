@@ -971,7 +971,7 @@ def main() -> int:
     files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
     ask_limit: Optional[int] = None
     if args.ask.strip():
-        desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true) LIMIT 0").fetchall()]
+        desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') LIMIT 0").fetchall()]
         avail_cols = list(dict.fromkeys(DERIVED_ADMIN_COLUMNS + desc_cols))
         row_fields, col_field, val_specs, nl_filters, ask_limit = parse_nl_cli(args.ask, avail_cols)
         filters = list(filters) + nl_filters
@@ -981,7 +981,7 @@ def main() -> int:
     used_fields = {f.upper() for f in row_fields + ([col_field] if col_field else [])}
     used_fields.update(f["field"].upper() for f in filters)
     needs_join = bool(used_fields & ADMIN_JOIN_FIELDS)
-    from_sql = f"FROM read_csv_auto({files_sql}, all_varchar=true) d"
+    from_sql = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d"
     if needs_join:
         from_sql += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
     where_sql, params = build_where(filters, args.where or None)
@@ -1027,7 +1027,7 @@ def main() -> int:
     # Export Detailed List first so Summary .xlsx can embed a live clickable hyperlink
     list_path: Optional[Path] = None
     if not args.skip_list:
-        detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true) d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
+        detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
         derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in DERIVED_ADMIN_COLUMNS)
         detail_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{where_sql}"
         sample_cols = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", params).fetchall()

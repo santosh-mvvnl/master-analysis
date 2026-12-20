@@ -512,3 +512,25 @@ def test_register_master_data_view_executes_editable_sql(sample_env):
     df = con.execute('SELECT "DISCOM", COUNT(*) AS cnt FROM master_data GROUP BY "DISCOM" ORDER BY 1').df()
     assert int(df["cnt"].sum()) == 5
     assert set(df["DISCOM"].tolist()) == {"DVVNL", "KESCO"}
+
+
+def test_csv_leading_and_trailing_apostrophes_preserved(tmp_path: Path):
+    """Regression test: DuckDB must not auto-detect single quote as CSV escape char."""
+    data_dir = tmp_path / "apostrophe_data"
+    fp = _create_sample_csv_gz(
+        data_dir / "MVVNL" / "MVVNL_DIV332542_NOV_2026.csv.gz",
+        [
+            {"ACCT_ID": "1", "DIV_CODE": "DIV332542", "BOOK_NO": "' 332542117890", "SERIAL_NBR": "'PO10316069", "NAME": "A", "OPR_FLG": "Y"},
+            {"ACCT_ID": "2", "DIV_CODE": "DIV332542", "BOOK_NO": "' 332542117891", "SERIAL_NBR": "'PO10316070", "NAME": "B", "OPR_FLG": "Y"},
+            {"ACCT_ID": "5775166000", "DIV_CODE": "DIV332542", "BOOK_NO": "' 332542117890", "SERIAL_NBR": "'PO10316069", "NAME": "SMT PUSHPA WO UMESH'", "OPR_FLG": "Y"},
+        ],
+    )
+    con = dpe.get_duckdb_connection(temp_dir=str(tmp_path / "spill"))
+    try:
+        con.execute("CREATE TABLE div_map (DIV_CODE VARCHAR, DIVISION_NAME VARCHAR, CIRCLE_NAME VARCHAR, ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)")
+        assert dpe.count_matching_rows(con, [fp]) == 3
+        dpe.register_master_data_view(con, [fp], has_mapping=True)
+        row = con.execute('SELECT "NAME", "BOOK_NO" FROM master_data WHERE "ACCT_ID" = \'5775166000\'').fetchone()
+        assert row == ("SMT PUSHPA WO UMESH'", "' 332542117890")
+    finally:
+        con.close()

@@ -60,11 +60,14 @@ DISCOMS: List[str] = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
 
 # Hierarchy fields derived from authoritative division mapping
 DERIVED_ADMIN_COLUMNS: List[str] = ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"]
+# Derived electrical load conversion columns matching UPPCL / MRI Analysis rules
+DERIVED_LOAD_COLUMNS: List[str] = ["LOAD_KW"]
+ALL_DERIVED_COLUMNS: List[str] = DERIVED_ADMIN_COLUMNS + DERIVED_LOAD_COLUMNS
 ADMIN_COLUMNS: List[str] = ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIV_CODE", "DIVISION_NAME", "DISTRICT"]
 
 # Explicit set of numeric columns safe to cast to DOUBLE for SUM/AVG/MIN/MAX
 NUMERIC_COLUMNS = {
-    "LOAD", "NO_OF_AC", "PAYOFF_BAL", "MULTIPLY_FACTOR", "LOOMS_GRTRTHN_60", "LOOMS_LESSTHN_60",
+    "LOAD", "LOAD_KW", "NO_OF_AC", "PAYOFF_BAL", "MULTIPLY_FACTOR", "LOOMS_GRTRTHN_60", "LOOMS_LESSTHN_60",
     "OPENING_READING_KWH", "OPENING_READING_KVAH", "CLOSING_READING_KWH", "CLOSING_READING_KVAH",
     "CLOSE_READING", "CONSUMPTION_KWH", "CONSUMPTION_KVAH", "CONSUMPTION_CURR_MNTH",
     "CONSUMPTION_PREV_MNTH", "CONSUMPTION_PREV_TO_PREV_MNTH", "LAST_OK_READING", "MET_FAULTY_CNT",
@@ -93,7 +96,7 @@ COLUMN_TAXONOMY: Dict[str, List[str]] = {
         "MOBILE_NO", "LANDLINE_NO", "NETWID",
     ],
     "Connection, Load & Tariff Profile": [
-        "SUPPLY_TYPE", "LOAD", "LOAD_UNIT", "CON_STATUS", "OPR_FLG",
+        "SUPPLY_TYPE", "LOAD", "LOAD_UNIT", "LOAD_KW", "CON_STATUS", "OPR_FLG",
         "CONNECTION_TYPE", "NO_OF_AC", "HEALTHY_CONSUMER", "SAUBHAGYA_FLAG",
         "PTW_SCHEME_REGD", "SUPPLY_VOLTAGE", "DOC", "TEMP_DISCON_DATE",
     ],
@@ -274,10 +277,10 @@ def discover_master_columns(
 
 
 def build_selectable_fields(source_columns: Sequence[str]) -> List[str]:
-    """Builds ordered selectable field list: derived hierarchy + all unique source columns."""
+    """Builds ordered selectable field list: derived hierarchy + derived load + all unique source columns."""
     seen = set()
     ordered: List[str] = []
-    for col in list(DERIVED_ADMIN_COLUMNS) + list(source_columns):
+    for col in list(ALL_DERIVED_COLUMNS) + list(source_columns):
         if col and col not in seen:
             seen.add(col)
             ordered.append(col)

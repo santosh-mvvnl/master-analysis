@@ -32,7 +32,9 @@ import pandas as pd
 
 from config import CONFIG, AppConfig, SystemResources, compute_dynamic_resources
 from master_schema import (
+    ALL_DERIVED_COLUMNS,
     DERIVED_ADMIN_COLUMNS,
+    DERIVED_LOAD_COLUMNS,
     NUMERIC_COLUMNS,
     load_division_mapping,
     make_value_label,
@@ -382,10 +384,27 @@ def _discom_fallback_expr(config: AppConfig) -> str:
     return f"COALESCE(NULLIF(m.\"DISCOM\", ''), {missing})"
 
 
+def _load_kw_expr(config: AppConfig = CONFIG) -> str:
+    """
+    Converted kW load matching UPPCL / MRI Analysis rules:
+    CEIL(CEIL(raw LOAD) * factor) where KW=1.0, KVA=0.9, BHP=0.746; NULL if <= 0 or unknown unit.
+    """
+    load_num = 'TRY_CAST(TRIM(d."LOAD") AS DOUBLE)'
+    unit_u = 'UPPER(TRIM(d."LOAD_UNIT"))'
+    whens = " ".join(
+        f"WHEN {load_num} > 0 AND {unit_u} = {escape_sql_literal(unit.upper())} "
+        f"THEN CAST(CEIL(CEIL({load_num}) * {float(factor)}) AS BIGINT)"
+        for unit, factor in config.load_unit_to_kw_factors.items()
+    )
+    return f"CASE {whens} ELSE NULL END"
+
+
 def _field_expr(f_name: str, config: AppConfig = CONFIG) -> str:
-    """Returns canonical SQL expression for a field (uses '-' for missing/blank)."""
+    """Returns canonical SQL expression for a field (uses '-' for missing/blank text fields)."""
     f_upper = f_name.upper()
     missing_lit = escape_sql_literal(config.missing_value_label)
+    if f_upper == "LOAD_KW":
+        return _load_kw_expr(config)
     if f_upper in {"ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"}:
         return f"COALESCE(NULLIF(TRIM(m.{quote_ident(f_upper)}), ''), {missing_lit})"
     if f_upper == "DISTRICT":
@@ -554,7 +573,7 @@ def build_pivot_sql(
         is_num = field in NUMERIC_COLUMNS
         target = f"d.{quote_ident(field)}"
 
-        if field.upper() in DERIVED_ADMIN_COLUMNS:
+        if field.upper() in ALL_DERIVED_COLUMNS:
             target = _field_expr(field, config=config)
 
         if "DISTINCT" in agg or "UNIQUE" in agg:
@@ -618,7 +637,7 @@ def build_detail_sql(
     else:
         derived_sql = ", ".join(
             f"{_field_expr(c, config=config)} AS {quote_ident(c)}"
-            for c in DERIVED_ADMIN_COLUMNS
+            for c in ALL_DERIVED_COLUMNS
         )
         select_sql = f"{derived_sql}, d.*"
 
@@ -753,7 +772,7 @@ def execute_pivot_batched(
         agg_u = v["agg"].upper()
         alias_q = quote_ident(v["alias"])
         is_num = field in NUMERIC_COLUMNS
-        target = _field_expr(field, config=config) if field.upper() in DERIVED_ADMIN_COLUMNS else f"d.{quote_ident(field)}"
+        target = _field_expr(field, config=config) if field.upper() in ALL_DERIVED_COLUMNS else f"d.{quote_ident(field)}"
 
         if "AVG" in agg_u or "MEAN" in agg_u:
             if is_num:
@@ -1452,6 +1471,21 @@ def register_master_data_view(
         raise ValueError("No files available to register as master_data view.")
     escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in file_list)
     union_opt = ", union_by_name=true" if union_by_name else ""
+    try:
+        src_cols = {
+            str(r[0]).upper()
+            for r in con.execute(
+                f"DESCRIBE SELECT * FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) LIMIT 0"
+            ).fetchall()
+        }
+    except Exception as exc:
+        if not union_by_name and _is_schema_mismatch_error(exc):
+            register_master_data_view(con, file_list, has_mapping=has_mapping, union_by_name=True)
+            return
+        src_cols = set()
+
+    has_load_kw = {"LOAD", "LOAD_UNIT"}.issubset(src_cols)
+    load_kw_line = f"    {_load_kw_expr(CONFIG)} AS \"LOAD_KW\",\n" if has_load_kw else ""
     if has_mapping:
         discom_expr = _discom_fallback_expr(CONFIG)
         view_sql = (
@@ -1461,6 +1495,7 @@ def register_master_data_view(
             f"    COALESCE(NULLIF(TRIM(m.\"ZONE_NAME\"), ''), '-') AS \"ZONE_NAME\",\n"
             f"    COALESCE(NULLIF(TRIM(m.\"CIRCLE_NAME\"), ''), '-') AS \"CIRCLE_NAME\",\n"
             f"    COALESCE(NULLIF(TRIM(m.\"DIVISION_NAME\"), ''), '-') AS \"DIVISION_NAME\",\n"
+            f"{load_kw_line}"
             f"    d.*\n"
             f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d\n"
             f"LEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
@@ -1468,7 +1503,9 @@ def register_master_data_view(
     else:
         view_sql = (
             f"CREATE OR REPLACE VIEW master_data AS\n"
-            f"SELECT d.*\n"
+            f"SELECT\n"
+            f"{load_kw_line}"
+            f"    d.*\n"
             f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d"
         )
     try:

@@ -1831,7 +1831,7 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
                 custom_predicate=snap_custom_pred,
                 config=CONFIG,
             )
-            total_cols = len(source_cols) + 4
+            total_cols = len(source_cols) + 5
             resolved_fmt, fmt_notice = select_export_format(expected_cnt, total_cols, detail_fmt, config=CONFIG)
             if fmt_notice:
                 st.info(fmt_notice)

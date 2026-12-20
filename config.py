@@ -356,6 +356,10 @@ class AppConfig:
             "category": "SUPPLY_TYPE",
             "tariff": "SUPPLY_TYPE",
             "load unit": "LOAD_UNIT",
+            "converted load": "LOAD_KW",
+            "load in kw": "LOAD_KW",
+            "load kw": "LOAD_KW",
+            "kw load": "LOAD_KW",
             "sanctioned load": "LOAD",
             "contracted load": "LOAD",
             "load": "LOAD",
@@ -432,6 +436,13 @@ class AppConfig:
         }
     )
 
+    load_unit_to_kw_factors: Dict[str, float] = field(
+        default_factory=lambda: {
+            "KW": 1.0,
+            "KVA": 0.9,
+            "BHP": 0.746,
+        }
+    )
     discom_prefix_map: Dict[str, str] = field(
         default_factory=lambda: {
             "DIV1": "PVVNL",

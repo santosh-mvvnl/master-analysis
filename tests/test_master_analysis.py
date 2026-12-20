@@ -534,3 +534,54 @@ def test_csv_leading_and_trailing_apostrophes_preserved(tmp_path: Path):
         assert row == ("SMT PUSHPA WO UMESH'", "' 332542117890")
     finally:
         con.close()
+
+
+def test_load_kw_derived_column_matches_mri_analysis(tmp_path: Path):
+    """Verify LOAD_KW matches MRI Analysis CEIL(CEIL(LOAD) * factor) conversion exactly."""
+    from nl_query_builder import parse_natural_language
+
+    fp = _create_sample_csv_gz(
+        tmp_path / "load_data" / "KESCO" / "KESCO_DIV501011_NOV_2026.csv.gz",
+        [
+            {"ACCT_ID": "1", "DIV_CODE": "DIV501011", "LOAD": "4.95", "LOAD_UNIT": "KW", "OPR_FLG": "Y", "BILL_CYC_CD": "MRI"},
+            {"ACCT_ID": "2", "DIV_CODE": "DIV501011", "LOAD": "5.0", "LOAD_UNIT": "KW", "OPR_FLG": "Y", "BILL_CYC_CD": "MRI"},
+            {"ACCT_ID": "3", "DIV_CODE": "DIV501011", "LOAD": "5.0", "LOAD_UNIT": "KVA", "OPR_FLG": "Y", "BILL_CYC_CD": "HV"},
+            {"ACCT_ID": "4", "DIV_CODE": "DIV501011", "LOAD": "5.2", "LOAD_UNIT": "KVA", "OPR_FLG": "Y", "BILL_CYC_CD": "HV"},
+            {"ACCT_ID": "5", "DIV_CODE": "DIV501011", "LOAD": "5.0", "LOAD_UNIT": "BHP", "OPR_FLG": "Y", "BILL_CYC_CD": "MRI"},
+            {"ACCT_ID": "6", "DIV_CODE": "DIV501011", "LOAD": "10.5", "LOAD_UNIT": "BHP", "OPR_FLG": "Y", "BILL_CYC_CD": "MRI"},
+            {"ACCT_ID": "7", "DIV_CODE": "DIV501011", "LOAD": "0", "LOAD_UNIT": "KW", "OPR_FLG": "Y", "BILL_CYC_CD": "MRI"},
+            {"ACCT_ID": "8", "DIV_CODE": "DIV501011", "LOAD": "5.0", "LOAD_UNIT": "", "OPR_FLG": "Y", "BILL_CYC_CD": "MRI"},
+        ],
+    )
+    con = dpe.get_duckdb_connection(temp_dir=str(tmp_path / "spill"))
+    try:
+        con.execute("CREATE TABLE div_map (DIV_CODE VARCHAR, DIVISION_NAME VARCHAR, CIRCLE_NAME VARCHAR, ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)")
+        dpe.register_master_data_view(con, [fp], has_mapping=True)
+        rows = dict(con.execute('SELECT "ACCT_ID", "LOAD_KW" FROM master_data ORDER BY 1').fetchall())
+        assert rows["1"] == 5      # CEIL(4.95) * 1.0 = 5
+        assert rows["2"] == 5      # CEIL(5.0) * 1.0 = 5
+        assert rows["3"] == 5      # CEIL(5.0 * 0.9) = CEIL(4.5) = 5
+        assert rows["4"] == 6      # CEIL(6 * 0.9) = CEIL(5.4) = 6
+        assert rows["5"] == 4      # CEIL(5.0 * 0.746) = CEIL(3.73) = 4  (< 5 KW!)
+        assert rows["6"] == 9      # CEIL(11 * 0.746) = CEIL(8.206) = 9
+        assert rows["7"] is None   # zero load
+        assert rows["8"] is None   # blank unit
+
+        # Raw LOAD >= 5 gives 6 rows (includes 5 BHP + blank unit, excludes 4.95 KW)
+        raw_cnt = dpe.count_matching_rows(con, [fp], filters=[{"field": "LOAD", "op": ">=", "value": 5}])
+        # Converted LOAD_KW >= 5 gives 5 rows (matches MRI Analysis!)
+        kw_cnt = dpe.count_matching_rows(con, [fp], filters=[{"field": "LOAD_KW", "op": ">=", "value": 5}])
+        assert raw_cnt == 6
+        assert kw_cnt == 5
+
+        # NL query maps "load kw >= 5" -> LOAD_KW
+        avail = ms.build_selectable_fields(["ACCT_ID", "DIV_CODE", "LOAD", "LOAD_UNIT", "OPR_FLG", "BILL_CYC_CD"])
+        assert "LOAD_KW" in avail
+        spec = parse_natural_language(
+            "DISCOM wise count of consumers where load kw >= 5 and OPR_FLG is Y",
+            avail,
+            use_llm_if_configured=False,
+        )
+        assert any(f["field"] == "LOAD_KW" and f["op"] == ">=" and f["value"] == 5.0 for f in spec.filters)
+    finally:
+        con.close()

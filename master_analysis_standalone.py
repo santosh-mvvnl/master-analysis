@@ -75,11 +75,14 @@ MAPPING_SHEETS = [
     ("All Div as per Billed Oct-25", "DIV_CODE", "DIV_NAME", "CIRCLE_NAME", "ZONE_NAME", "DISCOM", None),
 ]
 DISCOM_PREFIX_MAP = {"DIV1": "PVVNL", "DIV2": "DVVNL", "DIV3": "MVVNL", "DIV4": "PuVVNL", "DIV5": "KESCO"}
+LOAD_UNIT_TO_KW_FACTORS = {"KW": 1.0, "KVA": 0.9, "BHP": 0.746}
 DERIVED_ADMIN_COLUMNS = ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"]
+DERIVED_LOAD_COLUMNS = ["LOAD_KW"]
+ALL_DERIVED_COLUMNS = DERIVED_ADMIN_COLUMNS + DERIVED_LOAD_COLUMNS
 ADMIN_JOIN_FIELDS = {"DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME", "DISTRICT"}
 
 NUMERIC_COLUMNS = {
-    "LOAD", "NO_OF_AC", "PAYOFF_BAL", "MULTIPLY_FACTOR", "LOOMS_GRTRTHN_60", "LOOMS_LESSTHN_60",
+    "LOAD", "LOAD_KW", "NO_OF_AC", "PAYOFF_BAL", "MULTIPLY_FACTOR", "LOOMS_GRTRTHN_60", "LOOMS_LESSTHN_60",
     "OPENING_READING_KWH", "OPENING_READING_KVAH", "CLOSING_READING_KWH", "CLOSING_READING_KVAH",
     "CLOSE_READING", "CONSUMPTION_KWH", "CONSUMPTION_KVAH", "CONSUMPTION_CURR_MNTH",
     "CONSUMPTION_PREV_MNTH", "CONSUMPTION_PREV_TO_PREV_MNTH", "LAST_OK_READING", "MET_FAULTY_CNT",
@@ -186,9 +189,22 @@ def make_label(field: str, agg: str) -> str:
     return f"{p} {field}"
 
 
+def load_kw_expr() -> str:
+    """Converted kW load matching UPPCL / MRI Analysis: CEIL(CEIL(LOAD) * factor)."""
+    ln = 'TRY_CAST(TRIM(d."LOAD") AS DOUBLE)'
+    un = 'UPPER(TRIM(d."LOAD_UNIT"))'
+    whens = " ".join(
+        f"WHEN {ln} > 0 AND {un} = {escape_sql_lit(u)} THEN CAST(CEIL(CEIL({ln}) * {float(fac)}) AS BIGINT)"
+        for u, fac in LOAD_UNIT_TO_KW_FACTORS.items()
+    )
+    return f"CASE {whens} ELSE NULL END"
+
+
 def field_expr(col: str) -> str:
     u = col.upper()
     m = escape_sql_lit(MISSING_LABEL)
+    if u == "LOAD_KW":
+        return load_kw_expr()
     if u in {"ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"}:
         return f"COALESCE(NULLIF(TRIM(m.{quote_ident(u)}), ''), {m})"
     if u == "DISTRICT":
@@ -470,7 +486,8 @@ _NL_SYNONYMS = {
     "circles": "CIRCLE_NAME", "circle": "CIRCLE_NAME", "divisions": "DIVISION_NAME",
     "division code": "DIV_CODE", "division": "DIVISION_NAME", "district": "DISTRICT",
     "supply type": "SUPPLY_TYPE", "tariff": "SUPPLY_TYPE", "category": "SUPPLY_TYPE",
-    "load unit": "LOAD_UNIT", "load": "LOAD", "connection status": "CON_STATUS",
+    "load unit": "LOAD_UNIT", "converted load": "LOAD_KW", "load in kw": "LOAD_KW",
+    "load kw": "LOAD_KW", "kw load": "LOAD_KW", "load": "LOAD", "connection status": "CON_STATUS",
     "status": "CON_STATUS", "operational flag": "OPR_FLG", "opr flg": "OPR_FLG",
     "billing cycle": "BILL_CYC_CD", "bill cycle": "BILL_CYC_CD", "cycle": "BILL_CYC_CD",
     "meter status": "METER_STATUS", "inf bill": "INF_BILL",
@@ -972,7 +989,7 @@ def main() -> int:
     ask_limit: Optional[int] = None
     if args.ask.strip():
         desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') LIMIT 0").fetchall()]
-        avail_cols = list(dict.fromkeys(DERIVED_ADMIN_COLUMNS + desc_cols))
+        avail_cols = list(dict.fromkeys(ALL_DERIVED_COLUMNS + desc_cols))
         row_fields, col_field, val_specs, nl_filters, ask_limit = parse_nl_cli(args.ask, avail_cols)
         filters = list(filters) + nl_filters
         print(f"[NL] Prompt: {args.ask.strip()}")
@@ -993,7 +1010,7 @@ def main() -> int:
         group_parts.append(field_expr(col_field))
     for spec in val_specs:
         f_name, agg, alias = spec["field"], spec["agg"], quote_ident(spec["alias"])
-        target = field_expr(f_name) if f_name.upper() in DERIVED_ADMIN_COLUMNS else f"d.{quote_ident(f_name)}"
+        target = field_expr(f_name) if f_name.upper() in ALL_DERIVED_COLUMNS else f"d.{quote_ident(f_name)}"
         if "DISTINCT" in agg:
             expr = f"COUNT(DISTINCT NULLIF(TRIM(CAST({target} AS VARCHAR)), ''))"
         elif "COUNT" in agg:
@@ -1028,7 +1045,7 @@ def main() -> int:
     list_path: Optional[Path] = None
     if not args.skip_list:
         detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
-        derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in DERIVED_ADMIN_COLUMNS)
+        derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in ALL_DERIVED_COLUMNS)
         detail_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{where_sql}"
         sample_cols = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", params).fetchall()
         col_count = len(sample_cols)

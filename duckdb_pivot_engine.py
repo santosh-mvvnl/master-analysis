@@ -1387,3 +1387,94 @@ def validate_mapping_file(
     if p.suffix.lower() not in {e.lower() for e in allowed_exts}:
         return False, f"Unsupported mapping file extension '{p.suffix}'. Expected one of: {', '.join(allowed_exts)}"
     return True, ""
+
+
+# ----------------- DYNAMIC DATASET LABEL & SQL VIEW HELPERS -----------------
+_MONTH_NAMES = {
+    1: "January", 2: "February", 3: "March", 4: "April", 5: "May", 6: "June",
+    7: "July", 8: "August", 9: "September", 10: "October", 11: "November", 12: "December",
+}
+_MONTH_ABBR = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def derive_dataset_label(folder_path: str) -> str:
+    """
+    Derives a readable period/dataset label dynamically from the selected folder name.
+    Supports MMYYYY (e.g. 102026 -> October 2026), YYYYMM, YYYY-MM, Mon_YYYY, or falls
+    back cleanly to the folder name itself.
+    """
+    raw = str(folder_path or "").strip().strip('"').strip("'")
+    if not raw:
+        return "Select Data Source"
+    name = Path(raw).name or raw
+
+    # 1. Exact MMYYYY (e.g. 092026, 102026)
+    m = re.search(r"(?<!\d)(0[1-9]|1[0-2])(20\d{2})(?!\d)", name)
+    if m:
+        return f"{_MONTH_NAMES[int(m.group(1))]} {m.group(2)}"
+
+    # 2. YYYY-MM / YYYY_MM / YYYYMM (e.g. 2026-09, 202610)
+    m = re.search(r"(?<!\d)(20\d{2})[-_]?(0[1-9]|1[0-2])(?!\d)", name)
+    if m:
+        return f"{_MONTH_NAMES[int(m.group(2))]} {m.group(1)}"
+
+    # 3. Month name + Year (e.g. Oct_2026, SEPT-2026, October 2026)
+    m = re.search(
+        r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"[-_\s]*(20\d{2})\b",
+        name,
+        re.IGNORECASE,
+    )
+    if m:
+        return f"{_MONTH_NAMES[_MONTH_ABBR[m.group(1).lower()]]} {m.group(2)}"
+
+    # 4. Fallback: clean folder name
+    return name
+
+
+def register_master_data_view(
+    con: duckdb.DuckDBPyConnection,
+    file_list: Sequence[str],
+    has_mapping: bool = True,
+    union_by_name: bool = False,
+) -> None:
+    """
+    Registers a readable DuckDB view `master_data` over `file_list` (with optional
+    `div_map` hierarchy columns) so users can inspect and execute clean editable SQL.
+    """
+    if not file_list:
+        raise ValueError("No files available to register as master_data view.")
+    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in file_list)
+    union_opt = ", union_by_name=true" if union_by_name else ""
+    if has_mapping:
+        discom_expr = _discom_fallback_expr(CONFIG)
+        view_sql = (
+            f"CREATE OR REPLACE VIEW master_data AS\n"
+            f"SELECT\n"
+            f"    {discom_expr} AS \"DISCOM\",\n"
+            f"    COALESCE(NULLIF(TRIM(m.\"ZONE_NAME\"), ''), '-') AS \"ZONE_NAME\",\n"
+            f"    COALESCE(NULLIF(TRIM(m.\"CIRCLE_NAME\"), ''), '-') AS \"CIRCLE_NAME\",\n"
+            f"    COALESCE(NULLIF(TRIM(m.\"DIVISION_NAME\"), ''), '-') AS \"DIVISION_NAME\",\n"
+            f"    d.*\n"
+            f"FROM read_csv_auto([{escaped}], all_varchar=true{union_opt}) d\n"
+            f"LEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
+        )
+    else:
+        view_sql = (
+            f"CREATE OR REPLACE VIEW master_data AS\n"
+            f"SELECT d.*\n"
+            f"FROM read_csv_auto([{escaped}], all_varchar=true{union_opt}) d"
+        )
+    try:
+        con.execute(view_sql)
+    except Exception as exc:
+        if not union_by_name and _is_schema_mismatch_error(exc):
+            register_master_data_view(con, file_list, has_mapping=has_mapping, union_by_name=True)
+        else:
+            raise

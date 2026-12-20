@@ -12,6 +12,7 @@ discovered columns (Rules #4, #6, #9, #14).
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from config import CONFIG, AppConfig
-from duckdb_pivot_engine import validate_custom_predicate
+from duckdb_pivot_engine import escape_sql_literal, make_sql_alias, quote_ident, validate_custom_predicate
 from master_schema import DISCOMS, NUMERIC_COLUMNS, make_value_label
 
 logger = logging.getLogger(__name__)
@@ -560,3 +561,510 @@ def parse_natural_language(
         if llm_spec is not None:
             return llm_spec
     return parse_nl_deterministic(prompt, available_fields, config=config)
+
+
+# ----------------- EDITABLE SQL, SUGGESTIONS & SQL -> 2x2 PIVOT SYNC -----------------
+_SQL_KEYWORDS = {
+    "SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT", "OFFSET", "HAVING",
+    "AS", "AND", "OR", "NOT", "IN", "IS", "NULL", "TRUE", "FALSE", "LIKE", "ILIKE",
+    "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "ASC", "DESC", "DISTINCT",
+    "SUM", "COUNT", "AVG", "MEAN", "MIN", "MAX", "TRY_CAST", "CAST", "DOUBLE",
+    "VARCHAR", "INTEGER", "BIGINT", "FLOAT", "COALESCE", "NULLIF", "TRIM", "UPPER",
+    "LOWER", "LEFT", "RIGHT", "INNER", "JOIN", "ON", "UNION", "ALL", "WITH",
+    "MASTER_DATA", "DIV_MAP", "D", "M", "ROWS", "ONLY", "ROUND",
+}
+
+
+def format_editable_sql(spec: NLQuerySpec, table_name: str = "master_data") -> str:
+    """
+    Renders clean, human-editable DuckDB SQL targeting the virtual `master_data` view
+    (no 615 raw `.csv.gz` file paths cluttering the editor).
+    """
+    select_parts: List[str] = []
+    group_parts: List[str] = []
+
+    dims = list(spec.row_fields) + ([spec.col_field] if spec.col_field else [])
+    for col in dims:
+        q = quote_ident(col)
+        select_parts.append(q)
+        group_parts.append(q)
+
+    used_aliases = set()
+    for idx, v in enumerate(spec.value_fields):
+        f_name = v["field"]
+        agg = v["agg"].upper()
+        label = v.get("label") or make_value_label(f_name, v["agg"])
+        alias = make_sql_alias(label, idx)
+        suffix = 2
+        while alias.lower() in used_aliases:
+            alias = f"{alias}_{suffix}"
+            suffix += 1
+        used_aliases.add(alias.lower())
+
+        qf = quote_ident(f_name)
+        is_num = f_name.upper() in NUMERIC_COLUMNS
+        if "DISTINCT" in agg or "UNIQUE" in agg:
+            expr = f"COUNT(DISTINCT NULLIF(TRIM(CAST({qf} AS VARCHAR)), ''))"
+        elif "COUNT" in agg:
+            expr = "COUNT(*)"
+        elif "AVG" in agg or "MEAN" in agg:
+            expr = f"AVG(TRY_CAST({qf} AS DOUBLE))" if is_num else "COUNT(*)"
+        elif "MIN" in agg:
+            expr = f"MIN(TRY_CAST({qf} AS DOUBLE))" if is_num else f"MIN({qf})"
+        elif "MAX" in agg:
+            expr = f"MAX(TRY_CAST({qf} AS DOUBLE))" if is_num else f"MAX({qf})"
+        else:
+            expr = f"SUM(TRY_CAST({qf} AS DOUBLE))" if is_num else "COUNT(*)"
+        select_parts.append(f"{expr} AS {quote_ident(alias)}")
+
+    where_parts: List[str] = []
+    for f in spec.filters:
+        f_name = f["field"]
+        op = str(f.get("op", "=")).upper()
+        val = f.get("value")
+        qf = quote_ident(f_name)
+        if op in {"=", "!="}:
+            where_parts.append(f"{qf} {op} {escape_sql_literal(val)}")
+        elif op in {"IN", "NOT IN"}:
+            items = list(val) if isinstance(val, (list, tuple, set)) else [val]
+            if items:
+                joined = ", ".join(escape_sql_literal(x) for x in items)
+                where_parts.append(f"{qf} {op} ({joined})")
+            elif op == "IN":
+                where_parts.append("1 = 0")
+        elif op in {">=", "<=", ">", "<"}:
+            where_parts.append(f"TRY_CAST({qf} AS DOUBLE) {op} {float(val):g}")
+        elif op == "LIKE":
+            where_parts.append(f"{qf} ILIKE {escape_sql_literal(f'%{val}%')}")
+        elif op == "IS NULL":
+            where_parts.append(f"({qf} IS NULL OR TRIM({qf}) = '' OR {qf} = '-')")
+        elif op == "IS NOT NULL":
+            where_parts.append(f"({qf} IS NOT NULL AND TRIM({qf}) != '' AND {qf} != '-')")
+
+    if spec.custom_predicate and spec.custom_predicate.strip():
+        where_parts.append(f"({spec.custom_predicate.strip()})")
+
+    lines = [
+        "SELECT",
+        "    " + ",\n    ".join(select_parts or ["COUNT(*) AS \"Total_Records\""]),
+        f"FROM {table_name}",
+    ]
+    if where_parts:
+        lines.append("WHERE " + "\n  AND ".join(where_parts))
+    if group_parts:
+        lines.append("GROUP BY " + ", ".join(group_parts))
+    if spec.limit and spec.limit > 0:
+        first_metric_idx = len(group_parts) + 1 if spec.value_fields else 1
+        lines.append(f"ORDER BY {first_metric_idx} DESC")
+        lines.append(f"LIMIT {int(spec.limit)}")
+    elif group_parts:
+        lines.append("ORDER BY " + ", ".join(str(i + 1) for i in range(len(group_parts))))
+    return "\n".join(lines)
+
+
+def _split_top_level(text: str, delimiter: str = ",") -> List[str]:
+    """Splits SQL text on delimiter outside quotes and parentheses."""
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+        elif not in_sq and not in_dq:
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif depth == 0 and text[i : i + len(delimiter)] == delimiter:
+                parts.append("".join(buf).strip())
+                buf = []
+                i += len(delimiter)
+                continue
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+    return parts
+
+
+def _strip_quotes(ident: str) -> str:
+    s = ident.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace('""', '"')
+    return s
+
+
+def suggest_sql_corrections(
+    sql_text: str,
+    available_fields: Sequence[str],
+    config: AppConfig = CONFIG,
+) -> Dict[str, Any]:
+    """
+    Validates editable SQL and returns actionable suggestions + an optional
+    one-click auto-corrected SQL string:
+      {"is_safe": bool, "errors": [str], "suggestions": [str], "corrected_sql": str}
+    """
+    raw = str(sql_text or "").strip()
+    errors: List[str] = []
+    suggestions: List[str] = []
+    corrected = raw
+
+    if not raw:
+        return {"is_safe": False, "errors": ["SQL query is empty."], "suggestions": [], "corrected_sql": ""}
+
+    # Remove a harmless trailing semicolon as a suggested fix before safety check
+    if corrected.endswith(";") and corrected.count(";") == 1:
+        corrected = corrected[:-1].strip()
+        suggestions.append("Removed trailing semicolon (';') for DuckDB subquery/parity execution.")
+
+    ok_safe, safe_err = validate_custom_predicate(corrected)
+    if not ok_safe:
+        errors.append(safe_err)
+        return {"is_safe": False, "errors": errors, "suggestions": suggestions, "corrected_sql": corrected}
+
+    if not re.match(r"^(?:SELECT|WITH)\b", corrected, re.IGNORECASE):
+        errors.append("Only read-only SELECT queries are allowed.")
+        return {"is_safe": False, "errors": errors, "suggestions": suggestions, "corrected_sql": corrected}
+
+    # Check unbalanced single quotes / parentheses
+    stripped_no_esc = corrected.replace("''", "")
+    if stripped_no_esc.count("'") % 2 != 0:
+        errors.append("Unbalanced single quote (') detected in SQL.")
+    if corrected.count("(") != corrected.count(")"):
+        errors.append(f"Unbalanced parentheses: {corrected.count('(')} '(' vs {corrected.count(')')} ')'.")
+
+    avail_upper = {f.upper(): f for f in available_fields}
+    syn_map = {k.upper(): v for k, v in config.nl_column_synonyms.items() if v.upper() in avail_upper}
+
+    # 1. Check FROM table reference
+    m_from = re.search(r"\bFROM\s+([A-Za-z_\"][A-Za-z0-9_.\"]*)", corrected, re.IGNORECASE)
+    if m_from:
+        tbl = _strip_quotes(m_from.group(1))
+        if tbl.lower() not in {"master_data", "div_map"} and "read_csv" not in corrected.lower():
+            suggestions.append(f"Table '{tbl}' should be `master_data` (auto-fix available).")
+            corrected = re.sub(
+                rf"(\bFROM\s+){re.escape(m_from.group(1))}\b",
+                r"\1master_data",
+                corrected,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+
+    # 2. Wrap bare SUM/AVG on numeric varchar columns in TRY_CAST(... AS DOUBLE)
+    def _wrap_cast(match: re.Match[str]) -> str:
+        fn = match.group(1).upper()
+        inner = match.group(2).strip()
+        if "TRY_CAST" in inner.upper() or "CAST(" in inner.upper() or inner == "*":
+            return match.group(0)
+        col_clean = _strip_quotes(inner)
+        if col_clean.upper() in avail_upper and col_clean.upper() in NUMERIC_COLUMNS:
+            canonical = avail_upper[col_clean.upper()]
+            suggestions.append(
+                f"`{fn}({canonical})` on text-loaded CSV column should use `{fn}(TRY_CAST(\"{canonical}\" AS DOUBLE))`."
+            )
+            return f'{fn}(TRY_CAST("{canonical}" AS DOUBLE))'
+        return match.group(0)
+
+    corrected = re.sub(
+        r"\b(SUM|AVG|MIN|MAX)\s*\(\s*(\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\)",
+        _wrap_cast,
+        corrected,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. Detect unknown / misspelled column names (double-quoted or unquoted outside single quotes)
+    no_str_lits = re.sub(r"'[^']*'", "''", corrected)
+    # Remove alias definitions right after AS
+    no_aliases = re.sub(r'\bAS\s+"[^"]+"', "AS __ALIAS__", no_str_lits, flags=re.IGNORECASE)
+    no_aliases = re.sub(r"\bAS\s+[A-Za-z_][A-Za-z0-9_]*", "AS __ALIAS__", no_aliases, flags=re.IGNORECASE)
+
+    candidates = set(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"', no_aliases))
+    # Also scan uppercase/underscore tokens that look like column names
+    for tok in re.findall(r"\b([A-Za-z][A-Za-z0-9_]{2,})\b", no_aliases):
+        if "_" in tok or tok.isupper():
+            if tok.upper() not in _SQL_KEYWORDS and tok != "__ALIAS__":
+                candidates.add(tok)
+
+    seen_bad = set()
+    for cand in sorted(candidates):
+        cu = cand.upper()
+        if cu in avail_upper or cu in _SQL_KEYWORDS or cu == "__ALIAS__":
+            continue
+        if cu in seen_bad:
+            continue
+        seen_bad.add(cu)
+
+        # Synonym match first, then fuzzy match
+        replacement: Optional[str] = None
+        if cu.replace("_", " ") in syn_map:
+            replacement = avail_upper[syn_map[cu.replace("_", " ")].upper()]
+        else:
+            matches = difflib.get_close_matches(cu, list(avail_upper.keys()), n=1, cutoff=0.6)
+            if matches:
+                replacement = avail_upper[matches[0]]
+
+        if replacement:
+            suggestions.append(f"Unknown column `{cand}` — did you mean `{replacement}`?")
+            corrected = re.sub(rf'"{re.escape(cand)}"', f'"{replacement}"', corrected)
+            corrected = re.sub(rf"(?<!\")\b{re.escape(cand)}\b(?!\")", f'"{replacement}"', corrected)
+        else:
+            suggestions.append(f"Unknown column `{cand}` is not present in the selected dataset schema.")
+
+    # 4. Suggest GROUP BY when aggregates and plain columns appear together without GROUP BY
+    m_sel = re.search(r"^\s*SELECT\s+(.+?)\s+FROM\b", corrected, re.IGNORECASE | re.DOTALL)
+    has_group_by = bool(re.search(r"\bGROUP\s+BY\b", corrected, re.IGNORECASE))
+    if m_sel and not has_group_by:
+        exprs = _split_top_level(m_sel.group(1), ",")
+        agg_present = any(re.search(r"\b(SUM|COUNT|AVG|MIN|MAX)\s*\(", e, re.IGNORECASE) for e in exprs)
+        plain_dims: List[str] = []
+        for e in exprs:
+            e_no_as = _split_top_level_alias(e)[0].strip()
+            if not re.search(r"\b(SUM|COUNT|AVG|MIN|MAX)\s*\(", e_no_as, re.IGNORECASE):
+                col_c = _strip_quotes(e_no_as)
+                if col_c.upper() in avail_upper:
+                    plain_dims.append(quote_ident(avail_upper[col_c.upper()]))
+        if agg_present and plain_dims:
+            suggestions.append(f"Missing `GROUP BY` clause — suggest adding `GROUP BY {', '.join(plain_dims)}`.")
+            gb_clause = f"GROUP BY {', '.join(plain_dims)}"
+            if re.search(r"\b(ORDER\s+BY|LIMIT)\b", corrected, re.IGNORECASE):
+                corrected = re.sub(
+                    r"(\b(?:ORDER\s+BY|LIMIT)\b)",
+                    f"{gb_clause}\n\\1",
+                    corrected,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                corrected = f"{corrected}\n{gb_clause}"
+
+    # Deduplicate suggestions preserving order
+    unique_suggestions = list(dict.fromkeys(suggestions))
+    return {
+        "is_safe": not errors,
+        "errors": errors,
+        "suggestions": unique_suggestions,
+        "corrected_sql": corrected,
+    }
+
+
+def _split_top_level_alias(item: str) -> Tuple[str, Optional[str]]:
+    """Splits `<expr> AS <alias>` only when `AS` is at parenthesis depth 0 (never inside CAST/TRY_CAST)."""
+    depth = 0
+    in_sq = False
+    in_dq = False
+    last_as: Optional[Tuple[int, int]] = None
+    i = 0
+    n = len(item)
+    while i < n:
+        ch = item[i]
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq and not in_dq:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and item[i : i + 2].upper() == "AS":
+                prev_ok = i == 0 or item[i - 1].isspace()
+                next_ok = (i + 2) < n and item[i + 2].isspace()
+                if prev_ok and next_ok:
+                    last_as = (i, i + 2)
+        i += 1
+    if last_as:
+        return item[: last_as[0]].strip(), item[last_as[1] :].strip()
+    return item.strip(), None
+
+
+def parse_sql_to_pivot_spec(
+    sql_text: str,
+    available_fields: Sequence[str],
+) -> NLQuerySpec:
+    """
+    Reverse-parses a DuckDB SELECT query (generated or edited) back into an `NLQuerySpec`
+    so the Excel-like 2x2 PivotTable options (FILTERS, COLUMNS, ROWS, VALUES) auto-update
+    to match the SQL query.
+    """
+    spec = NLQuerySpec(raw_prompt="", parser_used="sql-sync")
+    sql = str(sql_text or "").strip().rstrip(";").strip()
+    if not sql:
+        return spec
+
+    avail_upper = {f.upper(): f for f in available_fields}
+
+    # 1. Extract SELECT list
+    m_sel = re.search(r"\bSELECT\s+(?:DISTINCT\s+)?(.+?)\s+FROM\b", sql, re.IGNORECASE | re.DOTALL)
+    dim_cols: List[str] = []
+    if m_sel:
+        for item in _split_top_level(m_sel.group(1), ","):
+            expr, _alias = _split_top_level_alias(item)
+            expr_u = expr.upper()
+
+            if re.search(r"\bCOUNT\s*\(\s*DISTINCT\b", expr_u):
+                m_col = re.search(r'["]?([A-Za-z_][A-Za-z0-9_]*)["]?\s*(?:AS\s+VARCHAR|\))', expr, re.IGNORECASE)
+                # Find any known column inside the expression
+                found = next(
+                    (avail_upper[t.upper()] for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr) if t.upper() in avail_upper),
+                    "ACCT_ID" if "ACCT_ID" in avail_upper else available_fields[0],
+                )
+                agg = "COUNT DISTINCT (Unique Values)"
+                spec.value_fields.append({"field": found, "agg": agg, "label": make_value_label(found, agg)})
+                continue
+
+            m_fn = re.match(r"^(SUM|COUNT|AVG|MEAN|MIN|MAX)\s*\((.+)\)$", expr, re.IGNORECASE | re.DOTALL)
+            if m_fn:
+                fn = m_fn.group(1).upper()
+                inner = m_fn.group(2).strip()
+                agg_map = {
+                    "SUM": "SUM",
+                    "COUNT": "COUNT (Records)",
+                    "AVG": "AVERAGE (Mean)",
+                    "MEAN": "AVERAGE (Mean)",
+                    "MIN": "MIN",
+                    "MAX": "MAX",
+                }
+                agg = agg_map[fn]
+                if inner == "*":
+                    f_col = "ACCT_ID" if "ACCT_ID" in avail_upper else available_fields[0]
+                else:
+                    f_col = next(
+                        (avail_upper[t.upper()] for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", inner) if t.upper() in avail_upper),
+                        "ACCT_ID" if "ACCT_ID" in avail_upper else available_fields[0],
+                    )
+                spec.value_fields.append({"field": f_col, "agg": agg, "label": make_value_label(f_col, agg)})
+                continue
+
+            # Plain dimension column
+            clean_col = _strip_quotes(expr).split(".")[-1].strip()
+            if clean_col.upper() in avail_upper:
+                canon = avail_upper[clean_col.upper()]
+                if canon not in dim_cols:
+                    dim_cols.append(canon)
+
+    # 2. Extract GROUP BY columns (authoritative for grouping dimensions)
+    m_gb = re.search(
+        r"\bGROUP\s+BY\s+(.+?)(?=\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|$)",
+        sql,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m_gb:
+        gb_cols: List[str] = []
+        for g_item in _split_top_level(m_gb.group(1), ","):
+            g_clean = _strip_quotes(g_item).split(".")[-1].strip()
+            if g_clean.isdigit():
+                idx = int(g_clean) - 1
+                if 0 <= idx < len(dim_cols):
+                    col_ref = dim_cols[idx]
+                    if col_ref not in gb_cols:
+                        gb_cols.append(col_ref)
+            elif g_clean.upper() in avail_upper:
+                canon = avail_upper[g_clean.upper()]
+                if canon not in gb_cols:
+                    gb_cols.append(canon)
+        if gb_cols:
+            dim_cols = gb_cols
+
+    spec.row_fields = dim_cols
+
+    # 3. Extract WHERE filters
+    m_wh = re.search(
+        r"\bWHERE\s+(.+?)(?=\bGROUP\s+BY\b|\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|$)",
+        sql,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m_wh:
+        raw_where = m_wh.group(1).strip()
+        # Split top-level AND clauses
+        conds = re.split(r"\s+AND\s+", raw_where, flags=re.IGNORECASE)
+        unparsed_parts: List[str] = []
+        for cond in conds:
+            c = cond.strip()
+            if not c:
+                continue
+            # TRY_CAST("COL" AS DOUBLE) op num
+            m_cast = re.match(
+                r'^(?:TRY_)?CAST\s*\(\s*"?([A-Za-z_][A-Za-z0-9_]*)"?\s+AS\s+\w+\s*\)\s*(>=|<=|!=|<>|>|<|=)\s*(-?[\d.,]+)$',
+                c,
+                re.IGNORECASE,
+            )
+            if m_cast and m_cast.group(1).upper() in avail_upper:
+                col_c = avail_upper[m_cast.group(1).upper()]
+                op = "!=" if m_cast.group(2) == "<>" else m_cast.group(2)
+                spec.filters.append({"field": col_c, "op": op, "value": float(m_cast.group(3).replace(",", ""))})
+                continue
+            # "COL" IN ('A', 'B')
+            m_in = re.match(
+                r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+(NOT\s+IN|IN)\s*\((.+)\)$',
+                c,
+                re.IGNORECASE,
+            )
+            if m_in and m_in.group(1).upper() in avail_upper:
+                col_c = avail_upper[m_in.group(1).upper()]
+                op = "NOT IN" if "NOT" in m_in.group(2).upper() else "IN"
+                items = [x.strip().strip("'\"") for x in _split_top_level(m_in.group(3), ",") if x.strip()]
+                spec.filters.append({"field": col_c, "op": op, "value": items})
+                continue
+            # "COL" = 'VAL' / != / ILIKE
+            m_eq = re.match(
+                r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*(ILIKE|LIKE|!=|<>|=)\s*\'([^\']*)\'$',
+                c,
+                re.IGNORECASE,
+            )
+            if m_eq and m_eq.group(1).upper() in avail_upper:
+                col_c = avail_upper[m_eq.group(1).upper()]
+                raw_op = m_eq.group(2).upper()
+                val = m_eq.group(3)
+                if "LIKE" in raw_op:
+                    spec.filters.append({"field": col_c, "op": "LIKE", "value": val.strip("%")})
+                else:
+                    spec.filters.append({"field": col_c, "op": "!=" if raw_op == "<>" else raw_op, "value": val})
+                continue
+            # "COL" >= num (unwrapped)
+            m_num = re.match(
+                r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*(>=|<=|!=|<>|>|<|=)\s*(-?[\d.,]+)$',
+                c,
+                re.IGNORECASE,
+            )
+            if m_num and m_num.group(1).upper() in avail_upper:
+                col_c = avail_upper[m_num.group(1).upper()]
+                op = "!=" if m_num.group(2) == "<>" else m_num.group(2)
+                spec.filters.append({"field": col_c, "op": op, "value": float(m_num.group(3).replace(",", ""))})
+                continue
+            # IS NULL / blank pattern
+            m_null = re.search(r'"?([A-Za-z_][A-Za-z0-9_]*)"?\s+IS\s+(NOT\s+)?NULL', c, re.IGNORECASE)
+            if m_null and m_null.group(1).upper() in avail_upper:
+                col_c = avail_upper[m_null.group(1).upper()]
+                spec.filters.append({"field": col_c, "op": "IS NOT NULL" if m_null.group(2) else "IS NULL", "value": ""})
+                continue
+            unparsed_parts.append(c)
+
+        if unparsed_parts:
+            spec.custom_predicate = " AND ".join(unparsed_parts)
+
+    # 4. Extract LIMIT
+    m_lim = re.search(r"\bLIMIT\s+(\d+)\b", sql, re.IGNORECASE)
+    if m_lim:
+        spec.limit = max(1, int(m_lim.group(1)))
+
+    spec.notes = [
+        *( [f"Row groups: {', '.join(spec.row_fields)}"] if spec.row_fields else [] ),
+        *( ["Metrics: " + ", ".join(v["label"] for v in spec.value_fields)] if spec.value_fields else [] ),
+        *( [f"Filter: {f['field']} {f['op']} {f['value']}"] for f in spec.filters ),
+    ]
+    return spec

@@ -455,3 +455,60 @@ def test_standalone_ask_nl_end_to_end_with_excel_hyperlink(sample_env):
     has_link = any(cell.hyperlink is not None for row in ws.iter_rows() for cell in row)
     wb.close()
     assert has_link is True
+
+
+def test_derive_dataset_label_dynamic():
+    assert dpe.derive_dataset_label(r"D:\Master Data\092026") == "September 2026"
+    assert dpe.derive_dataset_label(r"D:\Master Data\102026") == "October 2026"
+    assert dpe.derive_dataset_label(r"D:\Master Data\2026-11") == "November 2026"
+    assert dpe.derive_dataset_label(r"D:\Master Data\202604") == "April 2026"
+    assert dpe.derive_dataset_label(r"D:\Master Data\Aug_2025") == "August 2025"
+    assert dpe.derive_dataset_label(r"D:\CustomFolder") == "CustomFolder"
+    assert dpe.derive_dataset_label("") == "Select Data Source"
+
+
+def test_sql_suggestions_and_roundtrip_pivot_sync():
+    from nl_query_builder import format_editable_sql, parse_natural_language, parse_sql_to_pivot_spec, suggest_sql_corrections
+
+    avail = [
+        "DISCOM", "DIVISION_NAME", "SUPPLY_TYPE", "LOAD", "LOAD_UNIT",
+        "OPR_FLG", "BILL_CYC_CD", "ACCT_ID", "BILLED_AMOUNT", "TOTAL_OUTSTANDING",
+    ]
+    spec = parse_natural_language(
+        "DISCOM and SUPPLY_TYPE wise count of consumers and total billed amount "
+        "where load >= 5 and OPR_FLG is Y and billing cycle is MRI or HV",
+        avail,
+        use_llm_if_configured=False,
+    )
+    sql = format_editable_sql(spec)
+    assert "FROM master_data" in sql
+    assert "TRY_CAST(\"LOAD\" AS DOUBLE) >= 5" in sql
+
+    synced = parse_sql_to_pivot_spec(sql, avail)
+    assert synced.row_fields == ["DISCOM", "SUPPLY_TYPE"]
+    assert any(v["field"] == "BILLED_AMOUNT" and v["agg"] == "SUM" for v in synced.value_fields)
+    assert any(f["field"] == "OPR_FLG" and f["value"] == "Y" for f in synced.filters)
+    assert any(f["field"] == "BILL_CYC_CD" and f["op"] == "IN" and set(f["value"]) == {"MRI", "HV"} for f in synced.filters)
+
+    # Typo + missing TRY_CAST + missing GROUP BY + trailing semicolon
+    bad_sql = "SELECT DISCOM, SUM(BILLED_AMNT) FROM wrong_table;"
+    diag = suggest_sql_corrections(bad_sql, avail)
+    assert diag["is_safe"] is True
+    assert any("BILLED_AMOUNT" in s for s in diag["suggestions"])
+    assert any("master_data" in s for s in diag["suggestions"])
+    assert any("GROUP BY" in s for s in diag["suggestions"])
+    assert "BILLED_AMOUNT" in diag["corrected_sql"]
+    assert "FROM master_data" in diag["corrected_sql"]
+    assert "GROUP BY" in diag["corrected_sql"]
+
+    # DDL blocked
+    unsafe = suggest_sql_corrections("DROP TABLE master_data", avail)
+    assert unsafe["is_safe"] is False
+
+
+def test_register_master_data_view_executes_editable_sql(sample_env):
+    con, _data_dir, files, _tmp = sample_env
+    dpe.register_master_data_view(con, files, has_mapping=True)
+    df = con.execute('SELECT "DISCOM", COUNT(*) AS cnt FROM master_data GROUP BY "DISCOM" ORDER BY 1').df()
+    assert int(df["cnt"].sum()) == 5
+    assert set(df["DISCOM"].tolist()) == {"DVVNL", "KESCO"}

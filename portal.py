@@ -29,13 +29,20 @@ import streamlit as st
 
 from config import CONFIG, compute_dynamic_resources
 from download_server import register_download_link
-from nl_query_builder import EXAMPLE_NL_PROMPTS, parse_natural_language
+from nl_query_builder import (
+    EXAMPLE_NL_PROMPTS,
+    format_editable_sql,
+    parse_natural_language,
+    parse_sql_to_pivot_spec,
+    suggest_sql_corrections,
+)
 from duckdb_pivot_engine import (
     build_detail_sql,
     build_pivot_sql,
     compute_files_signature,
     configure_logging,
     count_matching_rows,
+    derive_dataset_label,
     execute_pivot_batched,
     export_pivot_to_excel,
     export_query_to_csv_native,
@@ -51,6 +58,7 @@ from duckdb_pivot_engine import (
     pick_file_dialog,
     pick_folder_dialog,
     register_division_mapping,
+    register_master_data_view,
     reshape_to_pivot_matrix,
     scan_master_files,
     select_export_format,
@@ -351,6 +359,10 @@ def _clear_loaded_data_state() -> None:
         "latest_params",
         "latest_query_sig",
         "latest_snapshot",
+        "nl_result",
+        "nl_sql_editor",
+        "pending_nl_sql_editor",
+        "pending_pivot_sync",
     ):
         st.session_state.pop(k, None)
 
@@ -476,13 +488,15 @@ with h_col1:
         </div>
         """
     )
+dynamic_period_label = derive_dataset_label(st.session_state.get("confirmed_data_dir", ""))
+
 with h_col2:
     render_html(
         f"""
         <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; margin-top:4px;">
             <span style="background:#EFF6FF; color:#1D4ED8; font-weight:600; font-size:12px;
                          padding:4px 12px; border-radius:9999px; border:1px solid #BFDBFE;">
-                {html.escape(CONFIG.billing_period_label)}
+                {html.escape(dynamic_period_label)}
             </span>
         </div>
         """
@@ -1032,12 +1046,51 @@ def render_linked_pivot_table(
     )
 
 
-# ----------------- 3A. NATURAL LANGUAGE -> AUTO SQL & HYPERLINKED SUMMARY -----------------
-with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", expanded=True):
+# ----------------- 3A. NATURAL LANGUAGE -> EDITABLE SQL & HYPERLINKED SUMMARY -----------------
+def _queue_pivot_sync(spec_obj) -> None:
+    """Schedules 2x2 Excel PivotTable widget state updates before next widget render."""
+    st.session_state["pending_pivot_sync"] = {
+        "rows": list(spec_obj.row_fields),
+        "col": spec_obj.col_field,
+        "values": list(spec_obj.value_fields),
+        "filter_fields": list(dict.fromkeys(f["field"] for f in spec_obj.filters)),
+        "custom_pred": spec_obj.custom_predicate or "",
+    }
+
+
+def _apply_pending_pivot_sync() -> None:
+    """Applies queued SQL->Pivot updates BEFORE widgets are instantiated."""
+    payload = st.session_state.pop("pending_pivot_sync", None)
+    if not payload:
+        return
+    rows = [r for r in payload["rows"] if r in ALL_SELECTABLE_FIELDS]
+    col_val = payload["col"] if (payload["col"] and payload["col"] in ALL_SELECTABLE_FIELDS and payload["col"] not in rows) else "None (Tabular Summary)"
+    flt_fields = [f for f in payload["filter_fields"] if f in ALL_SELECTABLE_FIELDS]
+    vals = [v for v in payload["values"] if v["field"] in ALL_SELECTABLE_FIELDS][:5]
+
+    st.session_state["pivot_filter_fields"] = flt_fields
+    st.session_state["pivot_row_fields"] = rows
+    st.session_state["pivot_col_field"] = col_val
+    st.session_state["pivot_num_metrics"] = max(1, len(vals))
+    for idx, v in enumerate(vals):
+        st.session_state[f"val_field_{idx}"] = v["field"]
+        st.session_state[f"val_agg_{idx}"] = v["agg"] if v["agg"] in AGGREGATION_FUNCTIONS else "SUM"
+    st.session_state["custom_predicate_input"] = payload.get("custom_pred", "")
+
+
+def _apply_pending_sql_text() -> None:
+    if "pending_nl_sql_editor" in st.session_state:
+        st.session_state["nl_sql_editor"] = st.session_state.pop("pending_nl_sql_editor")
+
+
+_apply_pending_sql_text()
+
+with st.container(border=True):
+    st.markdown("#### Natural Language Query -> Editable DuckDB SQL")
     st.caption(
         "Describe your criteria and desired summary in plain English. DuckDB SQL is auto-generated "
-        "using authentic discovered columns, and every number in the summary becomes a clickable "
-        "hyperlink downloading the exact matching record list (1:1 parity)."
+        "below in an **editable editor with suggestive corrections**, automatically populates the "
+        "2x2 Excel PivotTable quadrants, and renders clickable 1:1 parity download hyperlinks."
     )
     nl_ex_cols = st.columns([3.2, 1.2])
     with nl_ex_cols[0]:
@@ -1057,14 +1110,14 @@ with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", exp
     nl_prompt = st.text_area(
         "Criteria & Result Request:",
         key="nl_prompt_text",
-        height=88,
+        height=76,
         placeholder=(
             "e.g. DISCOM and SUPPLY_TYPE wise count of consumers, total billed amount and "
             "total outstanding where load >= 5 and OPR_FLG is Y and billing cycle is MRI or HV"
         ),
     ).strip()
 
-    nl_act1, nl_act2, nl_act3 = st.columns([1.8, 1.1, 3.1])
+    nl_act1, nl_act2, nl_act3 = st.columns([1.9, 1.1, 3.0])
     with nl_act1:
         run_nl = st.button("Generate SQL & Run Summary", key="btn_run_nl", type="primary", use_container_width=True)
     with nl_act2:
@@ -1078,7 +1131,7 @@ with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", exp
         )
     with nl_act3:
         st.caption(
-            f"Parser mode: {'Optional LLM + offline fallback' if CONFIG.nl_llm_api_key else 'Offline deterministic (no API key needed)'}"
+            f"Parser: {'Optional LLM + offline fallback' if CONFIG.nl_llm_api_key else 'Offline deterministic (no API key needed)'}"
         )
 
     if run_nl:
@@ -1087,6 +1140,10 @@ with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", exp
         else:
             nl_spec = parse_natural_language(nl_prompt, ALL_SELECTABLE_FIELDS, config=CONFIG)
             nl_vals = normalize_value_specs(nl_spec.value_fields)
+            editable_sql = format_editable_sql(nl_spec, table_name="master_data")
+            st.session_state["pending_nl_sql_editor"] = editable_sql
+            _queue_pivot_sync(nl_spec)
+
             nl_prog = st.progress(0.0, text="Generating SQL and running DuckDB query...")
             try:
                 def _on_nl_progress(done: int, total: int) -> None:
@@ -1106,27 +1163,100 @@ with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", exp
                 nl_prog.empty()
 
                 if nl_spec.limit and not nl_df.empty:
-                    # Sort descending by first metric for "Top N" requests
                     sort_col = nl_vals[0]["alias"]
                     if sort_col in nl_df.columns:
                         nl_df = nl_df.sort_values(by=sort_col, ascending=False).head(nl_spec.limit)
 
                 st.session_state["nl_result"] = {
+                    "mode": "nl",
                     "spec": nl_spec,
                     "values": nl_vals,
                     "df": nl_df,
                     "total_rows": nl_total_rows,
                     "elapsed": nl_elapsed,
-                    "sql": nl_sql,
+                    "sql": editable_sql,
                     "params": nl_params,
                     "files": list(active_files),
                     "mapping_path": active_mapping_path,
                     "batches": nl_batches,
                 }
+                st.rerun()
             except Exception as exc:
                 nl_prog.empty()
                 logger.exception("Natural language query failed")
                 st.error(f"Could not execute generated query: {exc}")
+
+    # Editable SQL Editor + Suggestive Corrections (NO nested expander!)
+    if st.session_state.get("nl_sql_editor") or "nl_result" in st.session_state:
+        st.markdown("##### Editable DuckDB SQL Query (`master_data` view)")
+        edited_sql = st.text_area(
+            "Editable SQL Query",
+            key="nl_sql_editor",
+            height=160,
+            label_visibility="collapsed",
+            placeholder='SELECT "DISCOM", COUNT(*) AS "Count_of_ACCT_ID"\nFROM master_data\nGROUP BY "DISCOM"',
+        )
+        diag = suggest_sql_corrections(edited_sql, ALL_SELECTABLE_FIELDS, config=CONFIG)
+
+        for err_msg in diag["errors"]:
+            st.error(err_msg)
+        if diag["suggestions"]:
+            st.info("**Suggestive SQL Corrections:**\n" + "\n".join(f"- {s}" for s in diag["suggestions"]))
+
+        sql_b1, sql_b2, sql_b3 = st.columns([1.4, 1.8, 1.8])
+        with sql_b1:
+            run_edited_sql = st.button("Run Edited SQL", key="btn_run_edited_sql", type="primary", use_container_width=True)
+        with sql_b2:
+            can_fix = bool(diag["suggestions"] and diag["corrected_sql"] and diag["corrected_sql"] != edited_sql.strip())
+            if st.button("Apply Suggested Fix", key="btn_apply_sql_fix", disabled=not can_fix, use_container_width=True):
+                st.session_state["pending_nl_sql_editor"] = diag["corrected_sql"]
+                st.rerun()
+        with sql_b3:
+            if st.button("Sync SQL -> 2x2 Pivot", key="btn_sync_sql_pivot", use_container_width=True):
+                synced = parse_sql_to_pivot_spec(edited_sql, ALL_SELECTABLE_FIELDS)
+                _queue_pivot_sync(synced)
+                st.rerun()
+
+        if run_edited_sql:
+            if not diag["is_safe"]:
+                st.error("Please fix the SQL error(s) above before executing.")
+            else:
+                clean_sql = diag["corrected_sql"] if (diag["corrected_sql"] and edited_sql.strip().endswith(";")) else edited_sql.strip()
+                parsed_spec = parse_sql_to_pivot_spec(clean_sql, ALL_SELECTABLE_FIELDS)
+                _queue_pivot_sync(parsed_spec)
+                t0_ed = time.perf_counter()
+                try:
+                    with st.spinner(f"Executing edited SQL over {format_in(len(active_files))} file(s)..."):
+                        register_master_data_view(con, active_files, has_mapping=bool(active_mapping_path))
+                        ed_df = con.execute(clean_sql).df()
+                        ed_elapsed = time.perf_counter() - t0_ed
+                        ed_vals = normalize_value_specs(parsed_spec.value_fields) if parsed_spec.value_fields else []
+                        ed_total = count_matching_rows(
+                            con,
+                            file_list=active_files,
+                            filters=parsed_spec.filters,
+                            custom_predicate=parsed_spec.custom_predicate,
+                            config=CONFIG,
+                        )
+                    st.session_state["nl_result"] = {
+                        "mode": "edited_sql",
+                        "spec": parsed_spec,
+                        "values": ed_vals,
+                        "df": ed_df,
+                        "total_rows": ed_total,
+                        "elapsed": ed_elapsed,
+                        "sql": clean_sql,
+                        "params": [],
+                        "files": list(active_files),
+                        "mapping_path": active_mapping_path,
+                        "batches": 1,
+                    }
+                    st.rerun()
+                except Exception as exc:
+                    logger.exception("Edited SQL execution failed")
+                    st.error(f"SQL execution error: {exc}")
+                    if diag["suggestions"]:
+                        st.warning("Try clicking **Apply Suggested Fix** above and re-running.")
 
     if "nl_result" in st.session_state:
         nlr = st.session_state["nl_result"]
@@ -1135,8 +1265,6 @@ with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", exp
         nl_df = nlr["df"]
         nl_total_rows = nlr["total_rows"]
         nl_elapsed = nlr["elapsed"]
-        nl_sql = nlr["sql"]
-        nl_params = nlr["params"]
         nl_files = nlr["files"]
         nl_map_path = nlr["mapping_path"]
 
@@ -1145,85 +1273,102 @@ with st.expander("Natural Language Query -> Auto SQL & Hyperlinked Summary", exp
         for w in nl_spec.warnings:
             st.warning(w)
 
-        with st.expander("Auto-Generated DuckDB SQL Query", expanded=False):
-            st.code(inline_sql_params(nl_sql, nl_params), language="sql")
-
         nk1, nk2, nk3, nk4 = st.columns(4)
         nk1.metric("Runtime", f"{nl_elapsed:.2f} s")
         nk2.metric("Matching records", format_in(nl_total_rows))
-        nk3.metric("Summary groups", format_in(len(nl_df)))
+        nk3.metric("Result rows", format_in(len(nl_df)))
         nk4.metric("Files scanned", f"{format_in(len(nl_files))} / {format_in(len(catalog_df))}")
 
-        nl_matrix, nl_gt, nl_meta = reshape_to_pivot_matrix(
-            nl_df,
-            row_fields=nl_spec.row_fields,
-            col_field=nl_spec.col_field,
-            value_fields=nl_vals,
-            show_grand_total=True,
-        )
-        if nl_matrix.empty:
-            st.info("No records match the specified natural-language criteria.")
+        if nlr.get("mode") == "edited_sql" and (not nl_spec.row_fields or not nl_vals):
+            st.dataframe(nl_df, use_container_width=True)
         else:
-            st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
-            render_linked_pivot_table(
-                pivot_matrix=nl_matrix,
-                gt_info=nl_gt,
-                value_meta=nl_meta,
-                snap_rows=nl_spec.row_fields,
-                snap_col=nl_spec.col_field,
-                snap_files=nl_files,
-                snap_filters=nl_spec.filters,
-                snap_custom_pred=nl_spec.custom_predicate,
-                mapping_path=nl_map_path,
-                export_format=nl_dl_fmt,
+            nl_matrix, nl_gt, nl_meta = reshape_to_pivot_matrix(
+                nl_df,
+                row_fields=nl_spec.row_fields,
+                col_field=nl_spec.col_field,
+                value_fields=nl_vals,
+                show_grand_total=True,
             )
-
-            # Parity badge
-            nl_cnt_specs = [v for v in nl_vals if is_count_metric(v["agg"]) and "DISTINCT" not in v["agg"].upper()]
-            if nl_cnt_specs and nl_cnt_specs[0]["alias"] in nl_df.columns and not nl_spec.limit:
-                nl_sum_cnt = int(round(float(nl_df[nl_cnt_specs[0]["alias"]].sum())))
-                ok_p, msg_p = verify_count_parity(nl_total_rows, nl_sum_cnt, label="NL Summary vs Source")
-                render_html(f'<span class="{"parity-badge-ok" if ok_p else "parity-badge-warn"}">{html.escape(msg_p)}</span>')
-
-            # Export NL summary workbook
-            nl_exp1, nl_exp2 = st.columns(2)
-            with nl_exp1:
-                nl_xdf = nl_matrix.copy()
-                if not nl_spec.col_field:
-                    nl_xdf = nl_xdf.rename(columns={m["col"]: m["label"] for m in nl_meta})
-                    nl_gt_x = nl_gt.rename(columns={m["col"]: m["label"] for m in nl_meta}) if nl_gt is not None else None
-                    nl_meta_x = [{**m, "col": m["label"]} for m in nl_meta]
+            if nl_matrix.empty:
+                st.info("No records match the specified criteria.")
+            else:
+                # Rename direct edited SQL columns cleanly if aliases differ
+                if nlr.get("mode") == "edited_sql":
+                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
+                    raw_col_names = list(nl_df.columns)
+                    for idx_m, m_info in enumerate(nl_vals):
+                        if m_info["alias"] not in nl_df.columns and (len(nl_spec.row_fields) + idx_m) < len(raw_col_names):
+                            m_info["alias"] = raw_col_names[len(nl_spec.row_fields) + idx_m]
+                    nl_matrix, nl_gt, nl_meta = reshape_to_pivot_matrix(
+                        nl_df,
+                        row_fields=nl_spec.row_fields,
+                        col_field=nl_spec.col_field,
+                        value_fields=nl_vals,
+                        show_grand_total=True,
+                    )
                 else:
-                    nl_gt_x, nl_meta_x = nl_gt, nl_meta
-                nl_buf = io.BytesIO()
-                export_pivot_to_excel(
-                    pivot_df=nl_xdf,
-                    output_path=nl_buf,
-                    title=f"UPPCL NL Query Summary — {nl_spec.raw_prompt[:60]}",
-                    row_fields=nl_spec.row_fields,
-                    gt_df=nl_gt_x,
-                    value_meta=nl_meta_x,
-                    config=CONFIG,
-                )
-                st.download_button(
-                    "Download NL Summary Excel (.xlsx)",
-                    data=nl_buf.getvalue(),
-                    file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                )
-            with nl_exp2:
-                st.download_button(
-                    "Download NL Summary CSV (.csv)",
-                    data=nl_xdf.to_csv(index=False).encode("utf-8"),
-                    file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
+                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its exact record list.")
+
+                render_linked_pivot_table(
+                    pivot_matrix=nl_matrix,
+                    gt_info=nl_gt,
+                    value_meta=nl_meta,
+                    snap_rows=nl_spec.row_fields,
+                    snap_col=nl_spec.col_field,
+                    snap_files=nl_files,
+                    snap_filters=nl_spec.filters,
+                    snap_custom_pred=nl_spec.custom_predicate,
+                    mapping_path=nl_map_path,
+                    export_format=nl_dl_fmt,
                 )
 
+                nl_cnt_specs = [v for v in nl_vals if is_count_metric(v["agg"]) and "DISTINCT" not in v["agg"].upper()]
+                if nl_cnt_specs and nl_cnt_specs[0]["alias"] in nl_df.columns and not nl_spec.limit:
+                    nl_sum_cnt = int(round(float(nl_df[nl_cnt_specs[0]["alias"]].sum())))
+                    ok_p, msg_p = verify_count_parity(nl_total_rows, nl_sum_cnt, label="NL Summary vs Source")
+                    render_html(f'<span class="{"parity-badge-ok" if ok_p else "parity-badge-warn"}">{html.escape(msg_p)}</span>')
 
-# ----------------- 3. EXCEL 2x2 PIVOTTABLE FIELDS -----------------
+                nl_exp1, nl_exp2 = st.columns(2)
+                with nl_exp1:
+                    nl_xdf = nl_matrix.copy()
+                    if not nl_spec.col_field:
+                        nl_xdf = nl_xdf.rename(columns={m["col"]: m["label"] for m in nl_meta})
+                        nl_gt_x = nl_gt.rename(columns={m["col"]: m["label"] for m in nl_meta}) if nl_gt is not None else None
+                        nl_meta_x = [{**m, "col": m["label"]} for m in nl_meta]
+                    else:
+                        nl_gt_x, nl_meta_x = nl_gt, nl_meta
+                    nl_buf = io.BytesIO()
+                    export_pivot_to_excel(
+                        pivot_df=nl_xdf,
+                        output_path=nl_buf,
+                        title=f"UPPCL {dynamic_period_label} — Query Summary",
+                        row_fields=nl_spec.row_fields,
+                        gt_df=nl_gt_x,
+                        value_meta=nl_meta_x,
+                        config=CONFIG,
+                    )
+                    st.download_button(
+                        "Download NL Summary Excel (.xlsx)",
+                        data=nl_buf.getvalue(),
+                        file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                with nl_exp2:
+                    st.download_button(
+                        "Download NL Summary CSV (.csv)",
+                        data=nl_xdf.to_csv(index=False).encode("utf-8"),
+                        file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+
+
+# ----------------- 3. EXCEL 2x2 PIVOTTABLE FIELDS (AUTO-SYNCED FROM SQL) -----------------
+_apply_pending_pivot_sync()
+
 st.markdown("### PivotTable Fields")
+st.caption("Auto-populated whenever you generate or run a Natural Language / SQL query above, or customize freely below.")
 
 b_top1, b_top2, b_top3 = st.columns([2.6, 0.9, 0.9])
 with b_top1:
@@ -1231,6 +1376,7 @@ with b_top1:
         "Excel Preset Template",
         options=["-- Custom Dynamic Pivot Table --"] + list(PIVOT_PRESETS.keys()),
         index=0,
+        key="pivot_preset_select",
         label_visibility="collapsed",
     )
 with b_top2:
@@ -1242,32 +1388,50 @@ with b_top3:
         st.session_state.clear()
         st.rerun()
 
-if preset_choice != "-- Custom Dynamic Pivot Table --":
+# Initialize widget state once (or on preset change) so SQL sync cleanly overwrites defaults
+_last_preset = st.session_state.get("_last_pivot_preset")
+if preset_choice != "-- Custom Dynamic Pivot Table --" and preset_choice != _last_preset:
     preset_data = PIVOT_PRESETS[preset_choice]
-    st.caption(f"Template: {preset_data['description']}")
-    default_rows = [r for r in preset_data["rows"] if r in ALL_SELECTABLE_FIELDS]
-    default_col = preset_data["column"] if preset_data["column"] in ALL_SELECTABLE_FIELDS else None
-    default_metrics = [m for m in preset_data["values"] if m["field"] in ALL_SELECTABLE_FIELDS]
-else:
-    default_rows = [r for r in ["DISCOM", "SUPPLY_TYPE"] if r in ALL_SELECTABLE_FIELDS]
-    default_col = None
-    default_metrics = [
-        {"field": "ACCT_ID", "agg": "COUNT (Records)"},
-        {"field": "BILLED_AMOUNT", "agg": "SUM"},
-    ]
+    st.session_state["pivot_row_fields"] = [r for r in preset_data["rows"] if r in ALL_SELECTABLE_FIELDS]
+    _p_col = preset_data["column"]
+    st.session_state["pivot_col_field"] = _p_col if (_p_col and _p_col in ALL_SELECTABLE_FIELDS) else "None (Tabular Summary)"
+    _p_vals = [m for m in preset_data["values"] if m["field"] in ALL_SELECTABLE_FIELDS]
+    st.session_state["pivot_num_metrics"] = max(1, len(_p_vals))
+    for _i, _mv in enumerate(_p_vals):
+        st.session_state[f"val_field_{_i}"] = _mv["field"]
+        st.session_state[f"val_agg_{_i}"] = _mv["agg"]
+    st.session_state["_last_pivot_preset"] = preset_choice
+elif _last_preset is None:
+    st.session_state["_last_pivot_preset"] = preset_choice
 
-default_filters = [f for f in ["OPR_FLG", "CON_STATUS", "BILL_CYC_CD"] if f in ALL_SELECTABLE_FIELDS]
+if preset_choice != "-- Custom Dynamic Pivot Table --":
+    st.caption(f"Template: {PIVOT_PRESETS[preset_choice]['description']}")
+
+st.session_state.setdefault(
+    "pivot_filter_fields",
+    [f for f in ["OPR_FLG", "CON_STATUS", "BILL_CYC_CD"] if f in ALL_SELECTABLE_FIELDS],
+)
+st.session_state.setdefault(
+    "pivot_row_fields",
+    [r for r in ["DISCOM", "SUPPLY_TYPE"] if r in ALL_SELECTABLE_FIELDS],
+)
+st.session_state.setdefault("pivot_col_field", "None (Tabular Summary)")
+st.session_state.setdefault("pivot_num_metrics", 2)
+st.session_state.setdefault("val_field_0", "ACCT_ID" if "ACCT_ID" in ALL_SELECTABLE_FIELDS else ALL_SELECTABLE_FIELDS[0])
+st.session_state.setdefault("val_agg_0", "COUNT (Records)")
+st.session_state.setdefault("val_field_1", "BILLED_AMOUNT" if "BILLED_AMOUNT" in ALL_SELECTABLE_FIELDS else ALL_SELECTABLE_FIELDS[0])
+st.session_state.setdefault("val_agg_1", "SUM")
 
 # Quadrant Row 1: FILTERS & COLUMNS
 quad_r1_c1, quad_r1_c2 = st.columns(2)
 
 with quad_r1_c1.container(border=True):
     render_html('<div><span class="quadrant-badge">F</span><span style="font-weight:700;font-size:14px;">FILTERS</span> <span style="font-size:12px;color:#64748B;">(Report Filter Area)</span></div>')
-    st.caption("Select fields to load authentic distinct AutoFilter dropdowns from DuckDB")
+    st.caption("Auto-synced from SQL WHERE clauses; select fields for authentic DuckDB AutoFilters")
     selected_filter_fields = st.multiselect(
         "Report Filters",
         options=ALL_SELECTABLE_FIELDS,
-        default=default_filters,
+        key="pivot_filter_fields",
         placeholder="Choose fields to filter report...",
         label_visibility="collapsed",
     )
@@ -1282,7 +1446,7 @@ with quad_r2_c1.container(border=True):
     selected_rows = st.multiselect(
         "Row Hierarchy",
         options=ALL_SELECTABLE_FIELDS,
-        default=default_rows,
+        key="pivot_row_fields",
         placeholder="Choose 1 or more row fields...",
         label_visibility="collapsed",
     )
@@ -1291,11 +1455,12 @@ with quad_r1_c2.container(border=True):
     render_html('<div><span class="quadrant-badge amber">C</span><span style="font-weight:700;font-size:14px;">COLUMNS</span> <span style="font-size:12px;color:#64748B;">(Column Labels Area)</span></div>')
     st.caption("Optional field across column headers (2D cross-tabulation)")
     col_options = ["None (Tabular Summary)"] + [f for f in ALL_SELECTABLE_FIELDS if f not in selected_rows]
-    default_col_idx = col_options.index(default_col) if (default_col and default_col in col_options) else 0
+    if st.session_state.get("pivot_col_field") not in col_options:
+        st.session_state["pivot_col_field"] = "None (Tabular Summary)"
     selected_col_raw = st.selectbox(
         "Column Field",
         options=col_options,
-        index=default_col_idx,
+        key="pivot_col_field",
         label_visibility="collapsed",
     )
     selected_col = None if selected_col_raw.startswith("None") else selected_col_raw
@@ -1304,20 +1469,19 @@ with quad_r2_c2.container(border=True):
     render_html('<div><span class="quadrant-badge amber">&Sigma;</span><span style="font-weight:700;font-size:14px;">VALUES</span> <span style="font-size:12px;color:#64748B;">(Calculation & Metrics Area)</span></div>')
     st.caption("Metrics to summarize (Sum, Count, Distinct Count, Avg, Min, Max)")
     num_metrics = int(
-        st.number_input("Values Count:", min_value=1, max_value=5, value=max(1, len(default_metrics)), step=1)
+        st.number_input("Values Count:", min_value=1, max_value=5, key="pivot_num_metrics", step=1)
     )
     raw_value_configs: List[Dict[str, str]] = []
     for i in range(num_metrics):
-        d_field = default_metrics[i]["field"] if i < len(default_metrics) else "BILLED_AMOUNT"
-        d_agg = default_metrics[i]["agg"] if i < len(default_metrics) else "SUM"
-        if d_field not in ALL_SELECTABLE_FIELDS:
-            d_field = ALL_SELECTABLE_FIELDS[0]
+        if st.session_state.get(f"val_field_{i}") not in ALL_SELECTABLE_FIELDS:
+            st.session_state[f"val_field_{i}"] = "BILLED_AMOUNT" if "BILLED_AMOUNT" in ALL_SELECTABLE_FIELDS else ALL_SELECTABLE_FIELDS[0]
+        if st.session_state.get(f"val_agg_{i}") not in AGGREGATION_FUNCTIONS:
+            st.session_state[f"val_agg_{i}"] = "SUM"
         v_col1, v_col2 = st.columns([1.2, 1])
         with v_col1:
             v_field = st.selectbox(
                 f"Field #{i + 1}",
                 options=ALL_SELECTABLE_FIELDS,
-                index=ALL_SELECTABLE_FIELDS.index(d_field),
                 key=f"val_field_{i}",
                 label_visibility="collapsed",
             )
@@ -1325,7 +1489,6 @@ with quad_r2_c2.container(border=True):
             v_agg = st.selectbox(
                 f"Agg #{i + 1}",
                 options=AGGREGATION_FUNCTIONS,
-                index=AGGREGATION_FUNCTIONS.index(d_agg) if d_agg in AGGREGATION_FUNCTIONS else 0,
                 key=f"val_agg_{i}",
                 label_visibility="collapsed",
             )
@@ -1604,7 +1767,7 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
             export_pivot_to_excel(
                 pivot_df=excel_df,
                 output_path=excel_buffer,
-                title=f"UPPCL Billing Analytics — {CONFIG.billing_period_label}",
+                title=f"UPPCL Billing Analytics — {dynamic_period_label}",
                 row_fields=snap_rows,
                 gt_df=gt_excel,
                 value_meta=meta_excel,

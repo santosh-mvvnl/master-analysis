@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
+import difflib
 import gzip
 import os
 import re
@@ -590,23 +591,45 @@ def parse_nl_cli(prompt: str, available_fields: Sequence[str]) -> Tuple[List[str
         lbl = make_label(f0, "COUNT")
         vals = [{"field": f0, "agg": "COUNT", "label": lbl, "alias": make_alias(lbl, 0)}]
 
+    avail_u_keys = list(avail_u.keys())
+
+    def _resolve_filter_col(phrase: str) -> Optional[str]:
+        hit = _match(phrase)
+        if hit:
+            return hit
+        cand = re.sub(r"[\s\-]+", "_", phrase.strip(" ,.;:()\"'")).upper()
+        if len(cand) >= 4:
+            close = difflib.get_close_matches(cand, avail_u_keys, n=1, cutoff=0.8)
+            if close:
+                canon = avail_u[close[0]]
+                print(f"[WARN] Auto-matched column '{phrase.strip()}' -> '{canon}' (please verify).")
+                return canon
+        return None
+
     flts: List[Dict[str, Any]] = []
     for ct in crit:
         for cond in re.split(r"\s+and\s+", ct, flags=re.IGNORECASE):
             c = cond.strip(" .,;")
             m_num = re.match(r"^(.+?)\s*(>=|<=|!=|>|<)\s*(-?[\d.,]+)$", c)
             if m_num:
-                fc = _match(m_num.group(1))
+                fc = _resolve_filter_col(m_num.group(1))
                 if fc:
                     flts.append({"field": fc, "op": m_num.group(2), "value": float(m_num.group(3).replace(",", ""))})
                     continue
-            m_eq = re.match(r"^(.+?)\s+(not\s+in|in|!=|=|is)\s+(.+)$", c, re.IGNORECASE)
+            m_like = re.match(r"^(.+?)\s+(?:contains|like|matching)\s+(.+)$", c, re.IGNORECASE)
+            if m_like:
+                fc = _resolve_filter_col(m_like.group(1))
+                val = re.sub(r"\s+(?:substring|string|text|value|word)$", "", m_like.group(2).strip(), flags=re.IGNORECASE).strip().strip("'\"")
+                if fc and val:
+                    flts.append({"field": fc, "op": "LIKE", "value": val})
+                    continue
+            m_eq = re.match(r"^(.+?)(?:\s*(!=|<>|=)\s*|\s+(not\s+in|in|is)\s+)(.+)$", c, re.IGNORECASE)
             if m_eq:
-                fc = _match(m_eq.group(1))
-                op_r = m_eq.group(2).upper()
-                vs = [x.strip(" '\"") for x in re.split(r"\s*(?:,|\bor\b)\s*", m_eq.group(3), flags=re.IGNORECASE) if x.strip(" '\"")]
+                fc = _resolve_filter_col(m_eq.group(1))
+                op_r = re.sub(r"\s+", " ", (m_eq.group(2) or m_eq.group(3) or "").upper())
+                vs = [x.strip(" '\"") for x in re.split(r"\s*(?:,|\bor\b)\s*", m_eq.group(4), flags=re.IGNORECASE) if x.strip(" '\"")]
                 if fc and vs:
-                    op = ("NOT IN" if len(vs) > 1 else "!=") if ("NOT" in op_r or op_r == "!=") else ("IN" if len(vs) > 1 else "=")
+                    op = ("NOT IN" if len(vs) > 1 else "!=") if ("NOT" in op_r or op_r in {"!=", "<>"}) else ("IN" if len(vs) > 1 else "=")
                     flts.append({"field": fc, "op": op, "value": vs if "IN" in op else vs[0]})
     return rows, col_f, vals, flts, limit_n
 

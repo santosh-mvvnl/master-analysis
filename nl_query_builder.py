@@ -197,6 +197,21 @@ def _parse_criteria_clause(
         return filters
 
     avail_set = {f.upper() for f in available_fields}
+    avail_upper_map = {f.upper(): f for f in available_fields}
+    avail_upper_keys = list(avail_upper_map.keys())
+
+    def _resolve_col(phrase: str) -> Optional[str]:
+        hit = _match_field(phrase, lookup)
+        if hit:
+            return hit
+        cand = re.sub(r"[\s\-]+", "_", phrase.strip(" ,.;:()\"'")).upper()
+        if len(cand) >= 4:
+            close = difflib.get_close_matches(cand, avail_upper_keys, n=1, cutoff=0.8)
+            if close:
+                canon = avail_upper_map[close[0]]
+                warnings.append(f"Auto-matched column '{phrase.strip()}' -> '{canon}' (please verify).")
+                return canon
+        return None
 
     # Split top-level conditions on " and " without breaking "between X and Y"
     tokens = re.split(r"\s+(?:and|&&)\s+(?=(?:[a-zA-Z_\"']))", clause_text.strip(), flags=re.IGNORECASE)
@@ -231,7 +246,7 @@ def _parse_criteria_clause(
         # 1. BETWEEN: "<field> between <low> and <high>"
         m = re.match(r"^(.+?)\s+between\s+(-?[\d.,]+)\s+and\s+(-?[\d.,]+)$", c, re.IGNORECASE)
         if m:
-            f_col = _match_field(m.group(1), lookup)
+            f_col = _resolve_col(m.group(1))
             if f_col:
                 lo = float(m.group(2).replace(",", ""))
                 hi = float(m.group(3).replace(",", ""))
@@ -243,7 +258,7 @@ def _parse_criteria_clause(
         # 2. IS NULL / BLANK / EMPTY
         m = re.match(r"^(.+?)\s+(?:is\s+)?(?:not\s+blank|not\s+null|not\s+empty|non[-\s]?blank)$", c, re.IGNORECASE)
         if m:
-            f_col = _match_field(m.group(1), lookup)
+            f_col = _resolve_col(m.group(1))
             if f_col:
                 filters.append({"field": f_col, "op": "IS NOT NULL", "value": ""})
                 notes.append(f"Filter: {f_col} IS NOT NULL")
@@ -251,7 +266,7 @@ def _parse_criteria_clause(
 
         m = re.match(r"^(.+?)\s+(?:is\s+)?(?:blank|null|empty|missing)$", c, re.IGNORECASE)
         if m:
-            f_col = _match_field(m.group(1), lookup)
+            f_col = _resolve_col(m.group(1))
             if f_col:
                 filters.append({"field": f_col, "op": "IS NULL", "value": ""})
                 notes.append(f"Filter: {f_col} IS NULL")
@@ -259,12 +274,12 @@ def _parse_criteria_clause(
 
         # 3. Numeric comparisons: >=, <=, !=, <>, >, <, words
         m = re.match(
-            r"^(.+?)\s*(>=|<=|!=|<>|>|<|at least|at most|greater than or equal to|less than or equal to|greater than|more than|above|over|less than|below|under)\s+(-?[\d.,]+)\s*(?:kw|kva|bhp|rs|inr|units|kwh)?$",
+            r"^(.+?)\s*(>=|<=|!=|<>|>|<|at least|at most|greater than or equal to|less than or equal to|greater than|more than|above|over|less than|below|under)\s*(-?[\d.,]+)\s*(?:kw|kva|bhp|rs|inr|units|kwh)?$",
             c,
             re.IGNORECASE,
         )
         if m:
-            f_col = _match_field(m.group(1), lookup)
+            f_col = _resolve_col(m.group(1))
             raw_op = m.group(2).lower()
             op_map = {
                 ">=": ">=", "at least": ">=", "greater than or equal to": ">=",
@@ -279,22 +294,26 @@ def _parse_criteria_clause(
                 notes.append(f"Filter: {f_col} {op_map[raw_op]} {num_val:g}")
                 continue
 
-        # 4. CONTAINS / LIKE
+        # 4. CONTAINS / LIKE (strip trailing descriptive words like "substring", "text", "string")
         m = re.match(r"^(.+?)\s+(?:contains|like|matching)\s+(.+)$", c, re.IGNORECASE)
         if m:
-            f_col = _match_field(m.group(1), lookup)
-            val = m.group(2).strip().strip("'\"")
+            f_col = _resolve_col(m.group(1))
+            val = re.sub(r"\s+(?:substring|string|text|value|word)$", "", m.group(2).strip(), flags=re.IGNORECASE).strip().strip("'\"")
             if f_col and val:
                 filters.append({"field": f_col, "op": "LIKE", "value": val})
                 notes.append(f"Filter: {f_col} LIKE '%{val}%'")
                 continue
 
-        # 5. NOT IN / IN / != / = / IS / ARE
-        m = re.match(r"^(.+?)\s+(not\s+in|in|is\s+not|not\s+equals|!=|<>|=|equals|is|are)\s+(.+)$", c, re.IGNORECASE)
+        # 5. NOT IN / IN / != / = / IS / ARE (optional spaces around =, !=, <>)
+        m = re.match(
+            r"^(.+?)(?:\s*(!=|<>|=)\s*|\s+(not\s+in|in|is\s+not|not\s+equals|equals|is|are)\s+)(.+)$",
+            c,
+            re.IGNORECASE,
+        )
         if m:
-            f_col = _match_field(m.group(1), lookup)
-            raw_op = re.sub(r"\s+", " ", m.group(2).lower())
-            vals = _parse_value_list(m.group(3))
+            f_col = _resolve_col(m.group(1))
+            raw_op = re.sub(r"\s+", " ", (m.group(2) or m.group(3) or "").lower())
+            vals = _parse_value_list(m.group(4))
             if f_col and vals:
                 # Normalize DISCOM casing gently
                 if f_col.upper() == "DISCOM":

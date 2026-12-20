@@ -763,3 +763,30 @@ def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
     assert proc_split.returncode == 0, f"STDOUT:\n{proc_split.stdout}\nSTDERR:\n{proc_split.stderr}"
     assert "[SPLIT CSV]" in proc_split.stdout
     assert len(list(out_split.glob("groups_*/*_consumers.csv"))) >= 1
+
+
+def test_nl_optional_spaces_contains_substring_and_fuzzy_col():
+    """Regression: parse 'opr_flg =y', 'opr_flg=Y', and 'mtr_config_typ_cd contains OA substring'."""
+    from nl_query_builder import parse_structured_nl_inputs
+    import master_analysis_standalone as mas
+
+    avail = ["DISCOM", "ACCT_ID", "OPR_FLG", "MTR_CONFIG_TY_CD", "MTR_TYPE_CD"]
+    spec = parse_structured_nl_inputs(
+        rows_text="DISCOM",
+        cols_text="",
+        values_text="count of consumers",
+        filters_text="opr_flg =y and mtr_config_typ_cd contains OA substring",
+        available_fields=avail,
+    )
+    assert any(f["field"] == "OPR_FLG" and f["op"] == "=" and f["value"] == "y" for f in spec.filters)
+    assert any(f["field"] == "MTR_CONFIG_TY_CD" and f["op"] == "LIKE" and f["value"] == "OA" for f in spec.filters)
+    assert any("MTR_CONFIG_TY_CD" in w for w in spec.warnings)
+
+    spec_nospace = parse_structured_nl_inputs("DISCOM", "", "count of consumers", "opr_flg=Y", avail)
+    assert spec_nospace.filters == [{"field": "OPR_FLG", "op": "=", "value": "Y"}]
+
+    _r, _c, _v, cli_flts, _lim = mas.parse_structured_nl_cli(
+        "DISCOM", "", "count of consumers", "opr_flg =y and mtr_config_typ_cd contains OA substring", avail
+    )
+    assert {"field": "OPR_FLG", "op": "=", "value": "y"} in cli_flts
+    assert {"field": "MTR_CONFIG_TY_CD", "op": "LIKE", "value": "OA"} in cli_flts

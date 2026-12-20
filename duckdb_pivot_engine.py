@@ -1166,8 +1166,16 @@ def export_query_to_csv_native(
             f"COPY ({inlined_sql}) TO {escape_sql_literal(path_str)} "
             f"(FORMAT CSV, HEADER true{comp_clause})"
         )
-        cnt_row = con.execute(f"SELECT COUNT(*) FROM ({sql})", list(params or [])).fetchone()
-        exported = int(cnt_row[0]) if cnt_row else 0
+        # Count exported rows directly from the written CSV/CSV.GZ file (1 scan instead of 2)
+        try:
+            cnt_row = con.execute(
+                f"SELECT COUNT(*) FROM read_csv_auto({escape_sql_literal(path_str)}, "
+                f"header=true, all_varchar=true, quote='\"', escape='\"')"
+            ).fetchone()
+            exported = int(cnt_row[0]) if cnt_row else 0
+        except Exception:
+            cnt_row = con.execute(f"SELECT COUNT(*) FROM ({sql})", list(params or [])).fetchone()
+            exported = int(cnt_row[0]) if cnt_row else 0
         return exported, time.perf_counter() - t0
     except Exception as exc:
         logger.warning("Native DuckDB COPY failed (%s); falling back to streaming CSV writer.", exc)

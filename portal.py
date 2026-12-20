@@ -886,6 +886,7 @@ def _make_slice_link(
     requested_format: str,
     stem: str,
     is_gt: bool = False,
+    expected_count: Optional[int] = None,
 ) -> str:
     url = register_download_link(
         file_list=file_list,
@@ -894,6 +895,7 @@ def _make_slice_link(
         mapping_path=mapping_path,
         requested_format=requested_format,
         filename_stem=stem,
+        expected_count=expected_count,
     )
     cls = "tbl-link-gt" if is_gt else "tbl-link"
     return (
@@ -925,29 +927,53 @@ def render_linked_pivot_table(
             else f"<th>{html.escape(str(c))}</th>"
             for c in pivot_matrix.columns
         ]
+        def _plain_count_val(raw_val: Any, agg_str: str) -> Optional[int]:
+            if not is_count_metric(agg_str) or "DISTINCT" in agg_str.upper():
+                return None
+            try:
+                if raw_val is None or pd.isna(raw_val):
+                    return 0
+                return int(round(float(raw_val)))
+            except Exception:
+                return None
+
+        row_count_col = next(
+            (c for c in pivot_matrix.columns if c in meta_by_col and is_count_metric(meta_by_col[c]["agg"]) and "DISTINCT" not in meta_by_col[c]["agg"].upper()),
+            None,
+        )
         body_rows: List[str] = []
         for row_dict in pivot_matrix.to_dict(orient="records"):
             row_filters = [{"field": r, "op": "=", "value": row_dict[r]} for r in snap_rows]
             stem = "_".join(str(row_dict[r]) for r in snap_rows) or "row"
+            row_exp_cnt = _plain_count_val(row_dict[row_count_col], meta_by_col[row_count_col]["agg"]) if row_count_col else None
             tds: List[str] = []
             for c in pivot_matrix.columns:
                 val = row_dict[c]
                 if c in meta_by_col:
                     disp = format_metric_value(val, meta_by_col[c]["agg"])
+                    val_exp = _plain_count_val(val, meta_by_col[c]["agg"])
+                    cell_exp = val_exp if val_exp is not None else row_exp_cnt
                     linked = _make_slice_link(
-                        disp, snap_files, snap_filters, row_filters, snap_custom_pred, mapping_path, export_format, stem
+                        disp, snap_files, snap_filters, row_filters, snap_custom_pred, mapping_path, export_format, stem,
+                        expected_count=cell_exp,
                     )
                     tds.append(f'<td class="num">{linked}</td>')
                 else:
                     disp = html.escape(str(val))
                     linked = _make_slice_link(
-                        disp, snap_files, snap_filters, row_filters, snap_custom_pred, mapping_path, export_format, stem
+                        disp, snap_files, snap_filters, row_filters, snap_custom_pred, mapping_path, export_format, stem,
+                        expected_count=row_exp_cnt,
                     )
                     tds.append(f"<td>{linked}</td>")
             body_rows.append(f"<tr>{''.join(tds)}</tr>")
 
         gt_tr = ""
         if gt_info is not None and not gt_info.empty:
+            gt_exp_cnt = (
+                _plain_count_val(gt_info[row_count_col].iloc[0], meta_by_col[row_count_col]["agg"])
+                if row_count_col and row_count_col in gt_info.columns
+                else None
+            )
             gt_tds: List[str] = []
             for c in pivot_matrix.columns:
                 val = gt_info[c].iloc[0] if c in gt_info.columns else ""
@@ -956,7 +982,8 @@ def render_linked_pivot_table(
                 else:
                     disp = f"<b>{html.escape(str(val))}</b>"
                 linked = _make_slice_link(
-                    disp, snap_files, snap_filters, [], snap_custom_pred, mapping_path, export_format, "GRAND_TOTAL", is_gt=True
+                    disp, snap_files, snap_filters, [], snap_custom_pred, mapping_path, export_format, "GRAND_TOTAL",
+                    is_gt=True, expected_count=gt_exp_cnt,
                 )
                 gt_tds.append(f'<td class="num">{linked}</td>' if c in meta_by_col else f"<td>{linked}</td>")
             gt_tr = f"<tr class='grand-total-row'>{''.join(gt_tds)}</tr>"
@@ -1288,7 +1315,7 @@ with st.container(border=True):
         nl_map_path = nlr["mapping_path"]
 
         if nl_spec.notes:
-            st.caption(f"**Parsed ({nl_spec.parser_used}):** " + " | ".join(nl_spec.notes))
+            st.caption(f"**Parsed ({nl_spec.parser_used}):** " + " | ".join(str(n) for n in nl_spec.notes))
         if nlr.get("skipped_empty", 0):
             st.caption(f"Skipped {format_in(int(nlr['skipped_empty']))} empty 0-row file(s) from scan.")
         for w in nl_spec.warnings:

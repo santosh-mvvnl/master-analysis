@@ -83,6 +83,7 @@ class _DownloadHandler(BaseHTTPRequestHandler):
         mapping_path: str = payload["mapping_path"]
         requested_fmt: str = payload["requested_format"]
         filename_stem: str = payload["filename_stem"]
+        expected_override: Optional[int] = payload.get("expected_count")
 
         con = get_duckdb_connection(db_path=":memory:")
         tmp_path: Optional[Path] = None
@@ -96,22 +97,32 @@ class _DownloadHandler(BaseHTTPRequestHandler):
                     "ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)"
                 )
 
-            expected_cnt = count_matching_rows(
-                con,
-                file_list=file_list,
-                filters=filters,
-                custom_predicate=custom_pred,
-                config=CONFIG,
-            )
             detail_sql, detail_params = build_detail_sql(
                 file_list=file_list,
                 filters=filters,
                 custom_predicate=custom_pred,
                 config=CONFIG,
             )
-            col_desc = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", detail_params).fetchall()
-            col_count = len(col_desc)
-            resolved_fmt, _notice = select_export_format(expected_cnt, col_count, requested_fmt, config=CONFIG)
+
+            req_norm = str(requested_fmt or "csv").lower().strip()
+            if req_norm in ("csv", "csv.gz"):
+                resolved_fmt = req_norm
+                expected_cnt = int(expected_override) if expected_override is not None else None
+            else:
+                expected_cnt = (
+                    int(expected_override)
+                    if expected_override is not None
+                    else count_matching_rows(
+                        con,
+                        file_list=file_list,
+                        filters=filters,
+                        custom_predicate=custom_pred,
+                        config=CONFIG,
+                    )
+                )
+                col_desc = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", detail_params).fetchall()
+                col_count = len(col_desc)
+                resolved_fmt, _notice = select_export_format(expected_cnt, col_count, requested_fmt, config=CONFIG)
 
             with tempfile.NamedTemporaryFile(
                 prefix="uppcl_dl_",
@@ -130,6 +141,8 @@ class _DownloadHandler(BaseHTTPRequestHandler):
                 actual_cnt, elapsed = export_query_to_excel_streaming(con, detail_sql, detail_params, tmp_path, config=CONFIG)
                 mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
+            if expected_cnt is None:
+                expected_cnt = actual_cnt
             parity_ok, parity_msg = verify_count_parity(expected_cnt, actual_cnt, label=filename_stem)
             dl_name = f"{_safe_filename(filename_stem)}_{actual_cnt}_consumers.{resolved_fmt}"
             file_size = tmp_path.stat().st_size
@@ -150,7 +163,7 @@ class _DownloadHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     self.wfile.write(chunk)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             logger.debug("Client closed download stream early.")
         except Exception as exc:
             logger.exception("Hyperlink download failed for token %s", token)
@@ -191,6 +204,7 @@ def register_download_link(
     mapping_path: str = "",
     requested_format: str = "csv",
     filename_stem: str = "uppcl_detail_list",
+    expected_count: Optional[int] = None,
 ) -> str:
     """Registers an immutable filter slice and returns its clickable `http://127.0.0.1:<port>/download/<token>` URL."""
     port = ensure_download_server()
@@ -202,6 +216,7 @@ def register_download_link(
         "mapping_path": str(mapping_path or ""),
         "requested_format": str(requested_format or "csv"),
         "filename_stem": _safe_filename(filename_stem),
+        "expected_count": int(expected_count) if expected_count is not None else None,
     }
     with _REGISTRY_LOCK:
         _TOKEN_REGISTRY[token] = payload

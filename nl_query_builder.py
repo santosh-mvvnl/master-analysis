@@ -1063,8 +1063,8 @@ def parse_sql_to_pivot_spec(
         spec.limit = max(1, int(m_lim.group(1)))
 
     spec.notes = [
-        *( [f"Row groups: {', '.join(spec.row_fields)}"] if spec.row_fields else [] ),
-        *( ["Metrics: " + ", ".join(v["label"] for v in spec.value_fields)] if spec.value_fields else [] ),
-        *( [f"Filter: {f['field']} {f['op']} {f['value']}"] for f in spec.filters ),
+        *([f"Row groups: {', '.join(spec.row_fields)}"] if spec.row_fields else []),
+        *(["Metrics: " + ", ".join(v["label"] for v in spec.value_fields)] if spec.value_fields else []),
+        *(f"Filter: {f['field']} {f['op']} {f['value']}" for f in spec.filters),
     ]
     return spec

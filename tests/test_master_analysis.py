@@ -634,3 +634,51 @@ def test_empty_gzip_files_excluded_in_edited_sql_view(tmp_path: Path):
         ) == 1
     finally:
         con.close()
+
+
+def test_parse_sql_notes_flat_strings_and_single_pass_download(sample_env):
+    """Regression: spec.notes must contain only strings and download_server verifies expected_count in 1 pass."""
+    import urllib.request
+    from download_server import register_download_link
+    from nl_query_builder import parse_sql_to_pivot_spec
+
+    sql = (
+        'SELECT "DISCOM", COUNT(*) AS "Count_of_ACCT_ID" '
+        'FROM master_data '
+        'WHERE TRY_CAST("LOAD_KW" AS DOUBLE) >= 5 AND "OPR_FLG" = \'Y\' AND "BILL_CYC_CD" IN (\'MRI\', \'HV\') '
+        'GROUP BY "DISCOM" ORDER BY 1'
+    )
+    spec = parse_sql_to_pivot_spec(sql, ["DISCOM", "ACCT_ID", "LOAD_KW", "OPR_FLG", "BILL_CYC_CD"])
+    assert spec.notes
+    assert all(isinstance(n, str) for n in spec.notes)
+    assert "Filter: LOAD_KW >= 5.0" in " | ".join(spec.notes)
+
+    _con, _data_dir, files, _tmp = sample_env
+    url = register_download_link(
+        file_list=files,
+        filters=[{"field": "OPR_FLG", "op": "=", "value": "Y"}, {"field": "BILL_CYC_CD", "op": "IN", "value": ["MRI", "HV"]}],
+        filename_stem="single_pass",
+        expected_count=4,
+    )
+    with urllib.request.urlopen(url, timeout=15) as resp:
+        assert resp.status == 200
+        assert (resp.headers.get("Content-Type") or "").startswith("text/csv")
+        assert (resp.headers.get("Content-Disposition") or "").endswith('_consumers.csv"')
+        assert resp.headers.get("X-Parity-Status") == "OK"
+        assert int(resp.headers.get("X-Row-Count")) == 4
+        body = resp.read().decode("utf-8")
+    assert len([ln for ln in body.splitlines() if ln.strip()]) - 1 == 4
+
+    # 0-row CSV export counts cleanly as 0 rows
+    url_zero = register_download_link(
+        file_list=files,
+        filters=[{"field": "OPR_FLG", "op": "=", "value": "NONEXISTENT_FLAG"}],
+        filename_stem="zero_rows",
+        expected_count=0,
+    )
+    with urllib.request.urlopen(url_zero, timeout=15) as resp_zero:
+        assert resp_zero.status == 200
+        assert resp_zero.headers.get("X-Parity-Status") == "OK"
+        assert int(resp_zero.headers.get("X-Row-Count")) == 0
+        body_zero = resp_zero.read().decode("utf-8")
+    assert len([ln for ln in body_zero.splitlines() if ln.strip()]) - 1 == 0

@@ -732,7 +732,12 @@ def export_detail_csv(
     comp = ", COMPRESSION GZIP" if compress_gzip else ""
     try:
         con.execute(f"COPY ({inlined}) TO {escape_sql_lit(p_str)} (FORMAT CSV, HEADER true{comp})")
-        cnt = con.execute(f"SELECT COUNT(*) FROM ({sql})", list(params)).fetchone()
+        try:
+            cnt = con.execute(
+                f"SELECT COUNT(*) FROM read_csv_auto({escape_sql_lit(p_str)}, header=true, all_varchar=true, quote='\"', escape='\"')"
+            ).fetchone()
+        except Exception:
+            cnt = con.execute(f"SELECT COUNT(*) FROM ({sql})", list(params)).fetchone()
         return (int(cnt[0]) if cnt else 0), time.perf_counter() - t0
     except Exception as exc:
         print(f"[WARN] Native DuckDB COPY fallback ({exc})", file=sys.stderr)

@@ -218,11 +218,13 @@ Across all existing and future projects involving datasets, CSV files, Excel fil
 
 **Objective:** Standardize DuckDB as the single mandatory default database across all projects for faster, scalable, zero-server data processing unless another database is explicitly specified.
 
-### 15. Mandatory Interactive Input Selection and Parquet Cache Management for All Projects
+### 15. Mandatory Interactive Input Selection and Optional Parquet Cache Management for All Projects
 
-Whenever any project, dashboard, pipeline, analytics application, or `_standalone.py` script requires importing one or more external folders or files (e.g., source data directories, CSV/Excel/Parquet/ZIP/GZIP datasets, division/reference mapping workbooks, templates, or configuration files), it MUST mandatorily ask the user to select or explicitly confirm the required input folder/file and subsequently ask the user to select the Parquet processing mode wherever DuckDB is used.
+Whenever any project, dashboard, pipeline, analytics application, or `_standalone.py` script requires importing one or more external folders or files (e.g., source data directories, CSV/Excel/Parquet/ZIP/GZIP datasets, division/reference mapping workbooks, templates, or configuration files), it MUST mandatorily ask the user to select or explicitly confirm the required input folder/file.
 
-This is a unified mandatory requirement covering input selection, source validation, Parquet cache creation, cache refresh, and analytical data loading.
+Additionally, every DuckDB-based application MUST provide an explicit choice regarding the use of Parquet files immediately after input source selection and validation.
+
+This is a unified requirement covering interactive input selection, optional Parquet cache creation, cache refresh, cache reuse, and analytical data loading.
 
 #### 1. Mandatory Interactive Folder / File Selection
 
@@ -244,43 +246,54 @@ This is a unified mandatory requirement covering input selection, source validat
 - Require the user to select or explicitly confirm the target path before scanning or loading records.
 - Do not automatically scan or import a previously configured folder without user confirmation.
 
-#### 2. Mandatory Parquet Processing Mode Selection
+#### 2. Mandatory Parquet Usage Selection
 
 Immediately after the original input folder/file selection and validation, every DuckDB-based project, dashboard and standalone application MUST ask the user how the selected source data should be processed.
 
-Display the following two mandatory choices:
+Present the following three options in the specified order:
 
-**Option A: Build / Refresh Parquet Files**
+**Option 1: Continue Without Parquet (Use Original Source Data)**
 
-- Create Parquet files from the selected original source data using DuckDB.
-- If a Parquet cache already exists, identify new, modified or missing source files and refresh only the affected Parquet files wherever possible.
+- Continue processing directly from the selected original source files using DuckDB.
+- Do not create, refresh, or use any existing Parquet cache.
+- Do not create a `Parquet` folder if it does not already exist.
+- If a Parquet folder already exists, leave it untouched and ignore it completely for the current execution.
+- Use the original CSV, CSV.GZ, Excel or other supported source files for all analytical operations.
+- Preserve the existing application functionality and business logic.
+
+**Option 2: Build / Refresh Parquet Files**
+
+- Convert the selected original source data into Parquet format using DuckDB.
+- Create the `Parquet` folder if it does not already exist.
+- If a Parquet cache already exists, identify new, modified, missing or corrupted source-to-cache mappings and refresh only the affected files wherever possible.
 - Preserve unchanged Parquet files and avoid unnecessary reconversion.
-- After successful cache creation or refresh, use the Parquet files as the primary analytical source.
+- After successful cache generation and validation, use Parquet files as the primary analytical source.
+- Never modify, delete, rename, move or overwrite the original source files.
 
-**Option B: Use Existing Parquet Files**
+**Option 3: Use Existing Parquet Files**
 
 - Use the existing Parquet cache without unnecessarily reconverting original source files.
-- Validate that the cache exists and corresponds to the currently selected source data.
+- Validate that the Parquet folder exists and corresponds to the currently selected source data.
 - Check source file metadata against the cache manifest.
 - If the cache is missing, incomplete, corrupted or outdated, clearly identify the affected files and ask the user whether to build or refresh the cache.
-- Never silently use an outdated or invalid cache.
+- Do not silently fall back to original source files when this option is selected.
+- If the user declines the required cache repair, cancel the analytical operation gracefully.
 
-**Mandatory interaction requirement:**
+**Mandatory interaction requirements:**
 
-- The user MUST be presented with both choices.
-- The application MUST NOT silently decide the Parquet processing mode.
-- If neither mode is explicitly selected, ask the user interactively.
-- An explicitly supplied CLI argument may satisfy this selection requirement for automated or batch execution.
-- Provide an option to cancel the operation gracefully.
-- This Parquet selection is mandatory for every DuckDB-based application, irrespective of the dataset size.
-
-For projects that do not use DuckDB, the original mandatory input-selection requirements remain applicable, but Parquet conversion must not be introduced unnecessarily.
+- All three options MUST be displayed in the specified order.
+- Option 1 (Continue Without Parquet) MUST be the first and default-highlighted choice, but MUST NOT be automatically selected without user confirmation.
+- The user must explicitly select an option before processing begins.
+- Provide a separate Cancel action to exit gracefully.
+- Do not silently choose any processing mode.
+- For CLI-based automated execution, explicitly supplied arguments may satisfy the selection requirement.
+- For non-DuckDB applications, retain the mandatory input-selection requirements without introducing unnecessary Parquet functionality.
 
 #### 3. Standard Parquet Folder Structure
 
-The Parquet cache MUST be created inside the same parent folder containing the original selected source data.
+Whenever Option 2 or Option 3 is selected, the Parquet cache MUST be located inside the same parent folder containing the selected original source data.
 
-The mandatory folder structure is:
+Standard structure:
 
 ```text
 Original Source Data/
@@ -293,7 +306,8 @@ Original Source Data/
 └── Parquet/
     ├── Original_File_1.parquet
     ├── Original_File_2.parquet
-    └── Original_File_3.parquet
+    ├── Original_File_3.parquet
+    └── Original_File_4.parquet
 ```
 
 For monthly or partitioned datasets:
@@ -321,25 +335,24 @@ Master Data/
 
 Folder placement requirements:
 
-- The `Parquet` folder must be located within the same parent directory as the selected original source data.
-- For a selected individual file, create the `Parquet` folder in the same directory as that file.
 - For a selected source directory, create the `Parquet` folder inside that directory.
+- For a selected individual file, create the `Parquet` folder in the same directory as that file.
 - Preserve the logical source folder and monthly partition structure wherever appropriate.
 - Never create the cache in the project directory, system temporary directory or an unrelated location.
-- Do not modify, rename, move, delete or overwrite original source files.
+- Keep the original source files untouched.
 
 #### 4. Parquet Conversion and Cache Generation
 
-When Build / Refresh Parquet Files is selected:
+When Option 2 is selected:
 
-- Use DuckDB for reading and converting supported original data sources into Parquet.
+- Use DuckDB to read and convert supported original data sources into Parquet.
 - Support CSV, CSV.GZ and other source formats supported by the project.
 - Preserve original column names, records, data values and business-relevant information.
-- Use suitable compression, preferably ZSTD or Snappy, depending on performance and storage requirements.
+- Use appropriate compression, preferably ZSTD or Snappy, depending on performance and storage requirements.
 - Preserve logical source-to-Parquet file mapping.
 - For Excel workbooks containing multiple sheets, preserve the required sheet-wise or dataset-wise structure.
-- Display conversion progress, source file count, processed file count, record count, conversion time and generated cache size.
-- Use temporary output files and atomic replacement wherever possible to prevent incomplete Parquet files from being treated as valid cache files.
+- Display conversion progress, source file count, processed file count, records converted, elapsed time and generated cache size.
+- Use temporary output files and atomic replacement wherever possible to avoid incomplete Parquet files being treated as valid cache.
 
 #### 5. Cache Manifest and Incremental Refresh
 
@@ -357,27 +370,44 @@ The manifest should contain:
 - Cache generation timestamp.
 - Optional SHA-256 checksum for stronger source integrity verification.
 
-Use the following logic:
+Use `(source file path, size, mtime)` as the basic change-detection key.
 
 | Source condition | Required action |
 |---|---|
 | New source file | Generate corresponding Parquet file |
 | Existing unchanged file | Reuse existing Parquet file |
 | Modified source file | Regenerate corresponding Parquet file |
-| Deleted source file | Mark its cache entry obsolete |
-| Missing Parquet file | Regenerate the affected file |
-| Corrupted Parquet file | Regenerate the affected file |
-| Invalid manifest | Validate and rebuild the necessary cache entries |
+| Deleted source file | Mark cache entry obsolete |
+| Missing Parquet file | Regenerate affected file |
+| Corrupted Parquet file | Regenerate affected file |
+| Invalid manifest | Validate and rebuild necessary cache entries |
 
-Use `(source file path, size, mtime)` as the basic change-detection key.
+For high-integrity applications, use SHA-256 verification as an additional check. File size and modification time alone must not be treated as cryptographic proof of unchanged contents.
 
-For applications requiring stronger data-integrity assurance, implement SHA-256 verification as an additional check. File size and modification time alone must not be treated as cryptographic proof of unchanged contents.
+#### 6. Use Existing Parquet Files and Validation
 
-#### 6. DuckDB Analytical Data Source
+When Option 3 is selected:
 
-Once the user selects and validates the Parquet processing mode, DuckDB MUST use the corresponding Parquet data as the primary analytical source.
+- Verify that the `Parquet` folder exists.
+- Validate the cache manifest.
+- Verify that every required source file has a corresponding valid Parquet file.
+- Identify new, modified, missing or corrupted cache entries.
+- Reuse unchanged Parquet files without unnecessary conversion.
+- If a refresh is required, display the affected files and ask the user for confirmation before proceeding.
+- If the user declines refresh or the cache cannot be validated, stop the operation with a clear diagnostic message.
+- Never silently switch to Option 1.
 
-All subsequent operations must consistently use the selected data mode, including:
+#### 7. DuckDB Analytical Data Source
+
+The selected processing mode MUST be maintained consistently throughout the entire application session.
+
+| Selected option | DuckDB data source |
+|---|---|
+| Option 1: Without Parquet | Original source files |
+| Option 2: Build / Refresh | Generated and validated Parquet files |
+| Option 3: Use Existing | Existing validated Parquet files |
+
+All analytical operations must follow the selected mode, including:
 
 - Dashboard summaries and KPIs.
 - Filter values and dropdown lookups.
@@ -388,38 +418,30 @@ All subsequent operations must consistently use the selected data mode, includin
 - CSV and Excel exports.
 - Standalone application outputs.
 
-Use DuckDB's native Parquet optimizations wherever applicable, including:
+Use DuckDB's native optimizations, including column pruning, predicate pushdown and row-group filtering wherever applicable.
 
-- Column pruning.
-- Predicate pushdown.
-- Row-group filtering.
-- Efficient aggregation and query execution.
+Avoid unnecessarily loading the entire dataset into Pandas. Prefer DuckDB-native SQL processing and retrieve only the required result sets.
 
-Avoid repeatedly decompressing and parsing original CSV/CSV.GZ files when a valid Parquet cache is available.
+#### 8. Data Integrity and Output Consistency
 
-Avoid loading the entire dataset into Pandas unnecessarily. Prefer DuckDB-native SQL processing and retrieve only the required result sets.
+Parquet conversion is strictly an optional storage and performance optimization.
 
-#### 7. Data Integrity and Output Consistency
+It MUST NOT change:
 
-Parquet conversion is strictly a storage and performance optimization. It must not introduce changes to source data or application business logic.
-
-The following must remain identical irrespective of whether the application reads original source data or Parquet:
-
-- Original source records.
-- Column names and business-relevant values.
-- Consumer counts and transaction counts.
-- Filtering conditions.
+- Original source data.
 - Business rules and calculation logic.
+- Filtering conditions.
+- Consumer counts or transaction counts.
 - Summary values and aggregations.
 - Detailed record-level outputs.
 - Hyperlinked record retrieval.
 - CSV and Excel export results.
 
-Implement appropriate source-versus-Parquet validation, including record counts and relevant data-level checks.
+The output generated using Parquet must be equivalent to the output generated directly from original source data.
 
-Do not treat a cache as valid merely because the Parquet file exists. Its relationship with the selected original source files must also be validated.
+Implement source-versus-Parquet validation through record counts and appropriate data-level checks.
 
-#### 8. Dashboard and Standalone Application Compatibility
+#### 9. Dashboard and Standalone Application Compatibility
 
 This unified requirement applies equally to:
 
@@ -432,88 +454,82 @@ This unified requirement applies equally to:
 
 For dashboards:
 
-- Display source folder/file selection on the initial configuration screen.
-- Display Build / Refresh Parquet Files and Use Existing Parquet Files as explicit processing choices.
-- Show cache status and storage information.
-- Provide a clear refresh facility.
+- Display input folder/file selection on the initial configuration screen.
+- Immediately afterwards, display all three Parquet processing options.
+- Show cache status and storage information when relevant.
+- Provide a clear Build / Refresh facility.
 
 For standalone applications:
 
-- Display the same input selection and Parquet processing choices through interactive prompts.
-- Support the following optional CLI arguments:
+- Display the same input selection and processing choices through interactive prompts.
+- Support the following CLI arguments:
 
 ```bash
-python application_standalone.py --input "D:\Master Data"
+python application_standalone.py --input "D:\Master Data" --no-cache
 
-python application_standalone.py --build-cache
-
-python application_standalone.py --use-cache
-```
-
-The arguments may be combined, for example:
-
-```bash
 python application_standalone.py --input "D:\Master Data" --build-cache
+
+python application_standalone.py --input "D:\Master Data" --use-cache
 ```
 
-If neither `--build-cache` nor `--use-cache` is supplied, the application MUST ask the user to select the processing mode interactively.
+CLI behaviour:
 
-The main project and corresponding `_standalone.py` script MUST follow the same folder structure, cache validation, incremental refresh and data-processing logic.
+- `--no-cache`: Use original source data without creating or using Parquet.
+- `--build-cache`: Build or incrementally refresh Parquet, then use it.
+- `--use-cache`: Validate and use existing Parquet files; ask before refreshing if required.
 
-#### 9. Validation, Cancellation and Error Handling
+If no Parquet-related argument is provided, ask the user to select one of the three options interactively.
+
+The main project and corresponding `_standalone.py` script MUST follow the same folder structure, cache validation, data-processing and selection logic.
+
+#### 10. Validation, Cancellation and Error Handling
 
 - Validate that every selected path exists and has the expected type.
-- Validate supported file extensions and readability before processing.
+- Validate supported extensions and readability before processing.
 - If a path is missing, empty or invalid, display a clear diagnostic message and allow re-selection.
-- If the user cancels input selection or presses Enter without selecting a required source, exit gracefully with an informative message.
-- If the user cancels Parquet processing, do not start analytics or silently switch to another data mode.
+- If the user cancels input selection or presses Enter without selecting a required source, exit gracefully.
+- If the user cancels the Parquet selection, do not start analytics.
 - Never generate mock, placeholder or partial synthetic data (Rule #4).
 - If Parquet conversion fails, preserve the original source data and report the failure.
 - If cache validation fails, do not use the invalid cache.
-- Where sufficient disk space is unavailable, display the required and available space and allow the user to cancel or resolve the issue.
+- Handle insufficient disk space gracefully.
+- Option 1 must remain available even when the Parquet cache is missing, outdated or corrupted.
 
-#### 10. Audit Transparency and Storage Monitoring
+#### 11. Audit Transparency and Resource Management
 
-Before beginning analysis, display the following information:
+Before beginning analysis, display:
 
 - Exact selected source folder/file path.
 - Number of selected source files.
-- Total source data size.
+- Total original source data size.
 - Selected processing mode.
-- Parquet cache folder path.
-- Number of valid, outdated, missing and newly generated Parquet files.
-- Total Parquet cache size.
+- Parquet cache folder path, if applicable.
+- Number of valid, outdated, missing and newly generated Parquet files, where applicable.
+- Total Parquet cache size, where applicable.
 - Available disk space.
 
-During cache generation, display meaningful progress and error information.
+During conversion, display meaningful progress and error information.
 
-Maintain conversion and cache-validation logs wherever appropriate.
+Configure DuckDB memory limits and temporary storage appropriately. Avoid excessive parallel processing and unnecessary creation of tiny Parquet files.
 
-#### 11. Performance and Resource Management
-
-- Avoid rebuilding unchanged Parquet files.
-- Avoid unnecessarily creating numerous tiny Parquet files.
-- Use suitable Parquet partitioning based on actual analytical requirements.
-- Configure DuckDB memory limits and temporary storage appropriately.
-- Avoid excessive parallel processing that may exhaust available RAM or disk I/O.
-- Ensure that the application remains usable with large datasets containing millions of records.
-- Display or log cache-building time and query execution time where practical.
+Record cache-building time and query execution time wherever practical.
 
 #### 12. Mandatory Acceptance Criteria
 
-A project or standalone application using DuckDB will not be considered complete unless all the following conditions are satisfied:
+A DuckDB-based project or standalone application will not be considered complete unless:
 
-1. The user is required to select or explicitly confirm every required input folder/file.
+1. The user must select or explicitly confirm every required input folder/file.
 2. No hard-coded source path is imported silently.
-3. Immediately after source selection, the user is presented with the mandatory Build / Refresh Parquet Files or Use Existing Parquet Files choice.
-4. The Parquet folder is created in the same parent folder as the original selected source data.
-5. Original source files remain untouched.
-6. Existing cache entries are validated against the original source data.
-7. Incremental refresh is implemented wherever applicable.
-8. DuckDB uses valid Parquet files for subsequent analytical operations when the Parquet mode is selected.
-9. The application produces equivalent analytical results regardless of the selected data representation.
-10. Cancellation, invalid paths, insufficient storage and cache failures are handled gracefully.
-11. The same behaviour is implemented in the main project and its corresponding `_standalone.py` script.
+3. Immediately after source selection, the user is presented with all three Parquet processing options.
+4. Option 1 allows complete operation without creating or using Parquet files.
+5. Option 2 creates or refreshes Parquet files inside the designated `Parquet` folder.
+6. Option 3 validates and uses existing Parquet files.
+7. Original source files always remain untouched.
+8. Incremental refresh is implemented wherever applicable.
+9. The selected processing mode remains consistent throughout the application session.
+10. All analytical results and exports remain equivalent across the three modes.
+11. Cancellation, invalid paths, insufficient storage and cache failures are handled gracefully.
+12. The same behaviour is implemented in the main project and its corresponding `_standalone.py` script.
 
 **Scope and Priority:** These standards are global and apply across all projects unless a project-specific requirement explicitly conflicts with a rule. Where a conflict exists, identify it and document the exception rather than silently ignoring the global standard.
 

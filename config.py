@@ -32,6 +32,29 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _env_float_tuple(name: str, default: Tuple[float, ...]) -> Tuple[float, ...]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    vals: List[float] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            vals.append(float(p))
+        except ValueError:
+            return default
+    return tuple(sorted(vals)) if vals else default
+
+
 def _env_str(name: str, default: str) -> str:
     raw = os.getenv(name)
     return raw.strip() if raw and raw.strip() else default
@@ -293,6 +316,46 @@ class AppConfig:
     # Missing-value display token (Rule #4 — zero synthetic placeholders)
     missing_value_label: str = "-"
 
+    # Case-insensitive text filter matching (opt-in toggle, configurable via env)
+    case_insensitive_filters: bool = field(
+        default_factory=lambda: _env_bool("CASE_INSENSITIVE_FILTERS", False)
+    )
+
+    # Configurable Arrear/Outstanding aging bucket thresholds (INR)
+    arrear_bucket_thresholds: Tuple[float, ...] = field(
+        default_factory=lambda: _env_float_tuple("ARREAR_BUCKET_THRESHOLDS", (10_000.0, 50_000.0, 100_000.0))
+    )
+
+    # Rule #15 optional Parquet cache settings (stored inside <source_dir>/Parquet/)
+    parquet_compression: str = field(
+        default_factory=lambda: _env_str("PARQUET_COMPRESSION", "ZSTD")
+    )
+    parquet_verify_sha256: bool = field(
+        default_factory=lambda: _env_bool("PARQUET_VERIFY_SHA256", False)
+    )
+
+    # Saved queries / presets persistence path
+    saved_queries_filename: str = field(
+        default_factory=lambda: _env_str("SAVED_QUERIES_FILE", "saved_queries.json")
+    )
+
+    # Localhost/LAN download server bind host & optional public base URL
+    download_bind_host: str = field(
+        default_factory=lambda: _env_str("DOWNLOAD_BIND_HOST", "127.0.0.1")
+    )
+    download_base_url: str = field(
+        default_factory=lambda: _env_str("DOWNLOAD_BASE_URL", "")
+    )
+
+    # Default columns checked in Data Quality & Completeness Audit
+    key_audit_columns: List[str] = field(
+        default_factory=lambda: [
+            "ACCT_ID", "DIV_CODE", "SUPPLY_TYPE", "LOAD", "LOAD_UNIT",
+            "OPR_FLG", "BILL_CYC_CD", "CON_STATUS", "METER_STATUS",
+            "BILLED_AMOUNT", "TOTAL_PAY_AMT", "TOTAL_OUTSTANDING",
+        ]
+    )
+
     # High-performance export thresholds (Rule #13.9)
     auto_excel_max_rows: int = field(
         default_factory=lambda: _env_int("AUTO_EXCEL_MAX_ROWS", 100_000)
@@ -465,6 +528,10 @@ class AppConfig:
     @property
     def duckdb_cache_path(self) -> Path:
         return Path(self.cache_dir) / self.duckdb_cache_filename
+
+    @property
+    def saved_queries_path(self) -> Path:
+        return Path(self.cache_dir) / self.saved_queries_filename
 
 
 def load_config(config_path: Optional[str] = None) -> AppConfig:

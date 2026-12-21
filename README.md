@@ -19,7 +19,11 @@ Interactive, Excel-style **2x2 PivotTable Analytics Portal** directly querying a
 - **Rule #10 — Automated Tests & Logging:** `tests/test_master_analysis.py` covering formatting, SQL safety, empty/null/duplicate/apostrophe cases, cascading filters, multi-metric 2D pivots, parity verification, tiered exports, dynamic batching, Rule #15 interactive pickers/validators, and standalone CLI execution.
 - **Rule #13 — Portable Standalone CMD Script:** Self-contained `master_analysis_standalone.py` exporting both **Summary** (`.xlsx`) and **Detailed List** files with `--format auto|xlsx|csv|csv.gz`, auto-format thresholds (`AUTO_EXCEL_MAX_ROWS = 100_000`, `AUTO_EXCEL_MAX_CELLS = 5_000_000`), native DuckDB `COPY` CSV/CSV.GZ, and tiered styled vs. streaming `openpyxl(write_only=True)` Excel exports.
 - **Rule #14 & 14.12 — DuckDB Default Engine & Dynamic Host Sizing:** Multi-threaded vectorized SQL directly over compressed `.csv.gz` master registers with runtime-calculated `memory_limit`, `threads`, and `max_temp_directory_size` from host RAM/CPU/disk, explicit `temp_directory` spilling, `enable_external_file_cache = false`, `union_by_name` mismatch fallback, and RAM-scaled batched execution.
-- **Rule #15 — Mandatory Interactive Folder / File Selection:** Neither the portal nor standalone CLI silently auto-imports hard-coded paths. The portal asks you to browse/enter and confirm the data folder and optional mapping workbook before loading; the standalone CLI opens native OS dialogs (with CMD fallback when headless or `--no-gui`), supports explicit `--input` / `--mapping` / `--no-mapping` flags for automation, validates paths, handles cancellation cleanly, and prints an audit summary before querying.
+- **Rule #15 — Mandatory Interactive Input Selection & 3-Option Optional Parquet Cache:** Neither the portal nor standalone CLI silently auto-imports hard-coded paths. Immediately after validating the selected folder and optional mapping workbook, both present **3 ordered choices** (+ Cancel): **Option 1: Continue Without Parquet** *(first & default-highlighted)*, **Option 2: Build / Refresh Parquet Files** (`<source_dir>/Parquet/` with ZSTD compression, atomic `.tmp` replacement, and incremental manifest refresh), and **Option 3: Use Existing Parquet Files** (manifest-validated; never silently falls back to Option 1). Supports `--input`, `--mapping`, `--no-mapping`, `--no-cache`, `--build-cache`, and `--use-cache`.
+- **Additional Analytics Features:**
+  - **4-Field Natural Language Query Panel** (`Rows`, `Columns`, `Values`, `Filters`) with fuzzy column matching, optional whitespace around `=`/`!=`, `contains ... substring` cleanup, editable DuckDB SQL with suggestive corrections, auto 2×2 PivotTable sync, and **Column & Distinct Value Peek**.
+  - **Derived Billing Columns & KPIs:** `LOAD_KW` (matching MRI Analysis `CEIL` conversion), config-driven `ARREAR_BUCKET`, `% Share of Consumers`, `Collection Efficiency (%)`, `Avg Dues per Consumer`, and `Avg Load (KW)`.
+  - **Case-Insensitive Filtering Toggle** (`--case-insensitive` / sidebar checkbox), **Saved Queries / Presets & History** (`--preset`, `--save-preset`), **Direct Read-Only SQL Mode** (`--sql` / `--sql-file`), **Data Quality Audit** (`--audit` + portal tab), **Month-over-Month (MoM) Comparison** (`--compare-input` + portal tab), **Empty 0-row CSV/CSV.GZ skipping**, **single-pass consumer-wise `.csv` hyperlink downloads**, **configurable download bind host/base URL**, and **`.meta.json` + `Export Audit` Excel trail**.
 
 ---
 
@@ -34,25 +38,21 @@ Opens at `http://localhost:8502`.
 
 ### 2. Run Standalone CLI Script (Rule #13)
 ```powershell
-# Default summary + tiered detailed list export into ./output
-python master_analysis_standalone.py --discom KESCO --limit-files 2
+# Interactive guided mode (folder -> mapping -> 3-option Parquet -> 4-field NL -> CMD summary -> NL CSV list download)
+python master_analysis_standalone.py
 
-# Natural Language -> Auto SQL -> Summary (.xlsx with hyperlink) + Detail List
+# Use original source data without Parquet + Natural Language -> Summary (.csv/.xlsx) + consumer-wise CSV list
 python master_analysis_standalone.py ^
-  --input "D:\Master Data\102026" ^
-  --ask "DISCOM and SUPPLY_TYPE wise count of consumers, total billed amount where load >= 5 and OPR_FLG is Y and billing cycle is MRI or HV" ^
-  --format auto
+  --input "D:\Master Data\112026" --no-cache ^
+  --ask "DISCOM wise count of consumers where load kw >= 5 and OPR_FLG is Y and billing cycle is MRI or HV"
 
-# Custom Excel-style pivot + filters + format control
-python master_analysis_standalone.py ^
-  --input "D:\Master Data\102026" ^
-  --discom KESCO,MVVNL ^
-  --rows DISCOM,SUPPLY_TYPE ^
-  --col LOAD_UNIT ^
-  --values "ACCT_ID:COUNT,BILLED_AMOUNT:SUM" ^
-  --filter "OPR_FLG=Y" ^
-  --filter "BILL_CYC_CD=MRI,HV" ^
-  --format auto
+# Build / refresh <source_dir>/Parquet/ cache once, then query fast with --use-cache
+python master_analysis_standalone.py --input "D:\Master Data\112026" --build-cache --audit
+python master_analysis_standalone.py --input "D:\Master Data\112026" --use-cache --compare-input "D:\Master Data\102026"
+
+# Direct read-only SQL file + case-insensitive filters + preset save/load
+python master_analysis_standalone.py --input "D:\Master Data\112026" --use-cache --sql-file query.sql
+python master_analysis_standalone.py --input "D:\Master Data\112026" --no-cache --case-insensitive --preset "MRI High Load"
 ```
 
 ### 3. Run Automated Tests
@@ -63,11 +63,13 @@ python -m pytest -v
 ---
 
 ## Project Structure
-- `config.py` — Centralized env-overridable configuration, dynamic system resource sizing, NL synonyms & optional LLM settings
-- `master_schema.py` — Dynamic DuckDB schema discovery, taxonomy & config-driven division mapping
-- `duckdb_pivot_engine.py` — Parameterized DuckDB pivot/detail SQL, dynamic batching/spilling, cascading distinct lookups, parity checks, Indian formatter, tiered export engine & Rule #15 path pickers
-- `nl_query_builder.py` — Natural language → Pivot Spec / SQL translator (offline deterministic default + optional opt-in LLM endpoint sending schema only)
-- `download_server.py` — Localhost-bound (`127.0.0.1`) opaque-token download server streaming exact 1:1 parity detail lists on hyperlink click
-- `portal.py` — Streamlit enterprise UI with Rule #15 source gate, Natural Language Query panel, 2x2 Excel PivotTable Fields, Rule #7 AutoFilters, Chart, and clickable download hyperlinks
-- `master_analysis_standalone.py` — Self-contained, portable Windows CMD script with `--ask` NL support & embedded Excel hyperlinks
+- `config.py` — Centralized env-overridable configuration, dynamic system resource sizing, arrear buckets, Parquet & download server settings, NL synonyms & optional LLM settings
+- `master_schema.py` — Dynamic DuckDB schema discovery (CSV/CSV.GZ & Parquet), taxonomy, derived columns (`LOAD_KW`, `ARREAR_BUCKET`) & config-driven division mapping
+- `parquet_cache.py` — Rule #15 3-option Parquet cache engine (`<source_dir>/Parquet/`, `manifest.json`, atomic ZSTD conversion, incremental refresh, validation)
+- `analytics_extras.py` — Saved queries/presets & history, derived billing KPIs, Data Quality Audit, MoM comparison, CSV size estimator & `.meta.json` / `Export Audit` sheet helpers
+- `duckdb_pivot_engine.py` — Parameterized DuckDB pivot/detail SQL (CSV & Parquet unified), dynamic batching/spilling, case-insensitive filters, cascading distinct lookups, parity checks, Indian formatter, tiered export engine & Rule #15 path pickers
+- `nl_query_builder.py` — 4-field structured & free-text NL → Pivot Spec / editable SQL translator with suggestive corrections & round-trip sync
+- `download_server.py` — Configurable bind-host (`127.0.0.1` default) opaque-token download server streaming single-pass 1:1 parity consumer-wise `.csv` lists on hyperlink click
+- `portal.py` — Streamlit enterprise UI with Rule #15 source & 3-option Parquet gates, NL panel, Saved Queries, Value Peek, 2×2 Excel PivotTable, Chart, Data Quality Audit, MoM Comparison & Export tabs
+- `master_analysis_standalone.py` — Self-contained, portable Windows CMD script synchronized with all portal rules & features
 - `tests/test_master_analysis.py` — Automated pytest validation suite

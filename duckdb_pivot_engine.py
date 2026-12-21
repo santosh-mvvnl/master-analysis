@@ -399,12 +399,38 @@ def _load_kw_expr(config: AppConfig = CONFIG) -> str:
     return f"CASE {whens} ELSE NULL END"
 
 
+def _arrear_bucket_expr(config: AppConfig = CONFIG) -> str:
+    """
+    Config-driven Outstanding/Arrear aging bucket label using `config.arrear_bucket_thresholds`.
+    Zero synthetic values: missing/non-numeric amounts yield '-'.
+    """
+    amt = 'TRY_CAST(TRIM(d."TOTAL_OUTSTANDING") AS DOUBLE)'
+    missing = escape_sql_literal(config.missing_value_label)
+    thresholds = sorted(float(t) for t in config.arrear_bucket_thresholds if t > 0)
+    if not thresholds:
+        return f"CASE WHEN {amt} IS NULL THEN {missing} ELSE 'All' END"
+
+    def _lbl(v: float) -> str:
+        return format_in(int(v), 0) if v.is_integer() else format_in(v, 2)
+
+    parts = [f"WHEN {amt} IS NULL THEN {missing}", f"WHEN {amt} <= 0 THEN '0 or Credit'"]
+    prev = 0.0
+    for th in thresholds:
+        label = f"<= {_lbl(th)}" if prev == 0.0 else f"{_lbl(prev)} - {_lbl(th)}"
+        parts.append(f"WHEN {amt} <= {th:g} THEN {escape_sql_literal(label)}")
+        prev = th
+    parts.append(f"ELSE {escape_sql_literal(f'> {_lbl(prev)}')}")
+    return f"CASE {' '.join(parts)} END"
+
+
 def _field_expr(f_name: str, config: AppConfig = CONFIG) -> str:
     """Returns canonical SQL expression for a field (uses '-' for missing/blank text fields)."""
     f_upper = f_name.upper()
     missing_lit = escape_sql_literal(config.missing_value_label)
     if f_upper == "LOAD_KW":
         return _load_kw_expr(config)
+    if f_upper == "ARREAR_BUCKET":
+        return _arrear_bucket_expr(config)
     if f_upper in {"ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"}:
         return f"COALESCE(NULLIF(TRIM(m.{quote_ident(f_upper)}), ''), {missing_lit})"
     if f_upper == "DISTRICT":
@@ -445,6 +471,8 @@ def filter_nonempty_files(file_list: Sequence[str]) -> Tuple[List[str], int]:
 
             if st_info.st_size == 0:
                 nonempty = False
+            elif f.lower().endswith(".parquet"):
+                nonempty = st_info.st_size > 0
             elif f.lower().endswith(".gz") and st_info.st_size <= 1024:
                 with gzip.open(f, "rb") as fh:
                     nonempty = len(fh.read(1)) > 0
@@ -463,6 +491,15 @@ def filter_nonempty_files(file_list: Sequence[str]) -> Tuple[List[str], int]:
     return kept, skipped
 
 
+def _build_read_expr(file_list: Sequence[str], union_by_name: bool = False) -> str:
+    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in file_list)
+    if file_list and all(f.lower().endswith(".parquet") for f in file_list):
+        union_opt = ", union_by_name=true" if union_by_name else ""
+        return f"read_parquet([{escaped}]{union_opt})"
+    union_opt = ", union_by_name=true" if union_by_name else ""
+    return f"read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt})"
+
+
 def _build_files_from_clause(
     file_list: Sequence[str],
     needs_admin_join: bool,
@@ -471,9 +508,7 @@ def _build_files_from_clause(
     nonempty, _skipped = filter_nonempty_files(file_list)
     if not nonempty:
         raise ValueError("No non-empty master data files remain in scope.")
-    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in nonempty)
-    union_opt = ", union_by_name=true" if union_by_name else ""
-    clause = f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d"
+    clause = f"FROM {_build_read_expr(nonempty, union_by_name=union_by_name)} d"
     if needs_admin_join:
         clause += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
     return clause
@@ -517,10 +552,16 @@ def _build_where_clause(
             col_expr = _field_expr(f_field, config=config)
 
             if f_op == "=":
-                clauses.append(f"{col_expr} = ?")
+                if config.case_insensitive_filters:
+                    clauses.append(f"UPPER(TRIM(CAST({col_expr} AS VARCHAR))) = UPPER(TRIM(?))")
+                else:
+                    clauses.append(f"{col_expr} = ?")
                 params.append(str(f_val))
             elif f_op == "!=":
-                clauses.append(f"{col_expr} != ?")
+                if config.case_insensitive_filters:
+                    clauses.append(f"UPPER(TRIM(CAST({col_expr} AS VARCHAR))) != UPPER(TRIM(?))")
+                else:
+                    clauses.append(f"{col_expr} != ?")
                 params.append(str(f_val))
             elif f_op in {"IN", "NOT IN"}:
                 items = list(f_val) if isinstance(f_val, (list, tuple, set)) else [f_val]
@@ -529,8 +570,12 @@ def _build_where_clause(
                     if f_op == "IN":
                         clauses.append("1 = 0")
                     continue
-                placeholders = ", ".join("?" for _ in items)
-                clauses.append(f"{col_expr} {f_op} ({placeholders})")
+                if config.case_insensitive_filters:
+                    placeholders = ", ".join("UPPER(TRIM(?))" for _ in items)
+                    clauses.append(f"UPPER(TRIM(CAST({col_expr} AS VARCHAR))) {f_op} ({placeholders})")
+                else:
+                    placeholders = ", ".join("?" for _ in items)
+                    clauses.append(f"{col_expr} {f_op} ({placeholders})")
                 params.extend(str(x) for x in items)
             elif f_op in {">=", "<=", ">", "<"}:
                 clauses.append(f"TRY_CAST({col_expr} AS DOUBLE) {f_op} ?")
@@ -690,9 +735,27 @@ def build_detail_sql(
         select_items = [f"{_field_expr(c, config=config)} AS {quote_ident(c)}" for c in selected_columns]
         select_sql = ", ".join(select_items)
     else:
+        nonempty_for_probe, _ = filter_nonempty_files(file_list)
+        src_col_set: set[str] = set()
+        if nonempty_for_probe:
+            try:
+                _p_con = duckdb.connect(database=":memory:")
+                _probe_expr = _build_read_expr([nonempty_for_probe[0]], union_by_name=False)
+                src_col_set = {
+                    str(r[0]).upper()
+                    for r in _p_con.execute(f"DESCRIBE SELECT * FROM {_probe_expr} LIMIT 0").fetchall()
+                }
+                _p_con.close()
+            except Exception:
+                src_col_set = set()
+        derived_cols = [
+            c for c in ALL_DERIVED_COLUMNS
+            if (c != "LOAD_KW" or {"LOAD", "LOAD_UNIT"}.issubset(src_col_set))
+            and (c != "ARREAR_BUCKET" or "TOTAL_OUTSTANDING" in src_col_set)
+        ]
         derived_sql = ", ".join(
             f"{_field_expr(c, config=config)} AS {quote_ident(c)}"
-            for c in ALL_DERIVED_COLUMNS
+            for c in derived_cols
         )
         select_sql = f"{derived_sql}, d.*"
 
@@ -1537,14 +1600,11 @@ def register_master_data_view(
         logger.info("Skipped %d empty 0-row file(s) while registering master_data view.", skipped_empty)
     if not nonempty_files:
         raise ValueError("No non-empty master data files remain in scope.")
-    escaped = ", ".join(escape_sql_literal(f.replace("\\", "/")) for f in nonempty_files)
-    union_opt = ", union_by_name=true" if union_by_name else ""
+    read_expr = _build_read_expr(nonempty_files, union_by_name=union_by_name)
     try:
         src_cols = {
             str(r[0]).upper()
-            for r in con.execute(
-                f"DESCRIBE SELECT * FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) LIMIT 0"
-            ).fetchall()
+            for r in con.execute(f"DESCRIBE SELECT * FROM {read_expr} LIMIT 0").fetchall()
         }
     except Exception as exc:
         if not union_by_name and _is_schema_mismatch_error(exc):
@@ -1552,18 +1612,21 @@ def register_master_data_view(
             return
         logger.warning("Full DESCRIBE failed (%s); probing first non-empty file for schema.", exc)
         try:
-            first_esc = escape_sql_literal(nonempty_files[0].replace("\\", "/"))
+            first_expr = _build_read_expr([nonempty_files[0]], union_by_name=False)
             src_cols = {
                 str(r[0]).upper()
-                for r in con.execute(
-                    f"DESCRIBE SELECT * FROM read_csv_auto([{first_esc}], all_varchar=true, quote='\"', escape='\"') LIMIT 0"
-                ).fetchall()
+                for r in con.execute(f"DESCRIBE SELECT * FROM {first_expr} LIMIT 0").fetchall()
             }
         except Exception:
             src_cols = set()
 
     has_load_kw = {"LOAD", "LOAD_UNIT"}.issubset(src_cols)
-    load_kw_line = f"    {_load_kw_expr(CONFIG)} AS \"LOAD_KW\",\n" if has_load_kw else ""
+    has_arrear_bkt = "TOTAL_OUTSTANDING" in src_cols
+    derived_lines = ""
+    if has_load_kw:
+        derived_lines += f"    {_load_kw_expr(CONFIG)} AS \"LOAD_KW\",\n"
+    if has_arrear_bkt:
+        derived_lines += f"    {_arrear_bucket_expr(CONFIG)} AS \"ARREAR_BUCKET\",\n"
     if has_mapping:
         discom_expr = _discom_fallback_expr(CONFIG)
         view_sql = (
@@ -1573,18 +1636,18 @@ def register_master_data_view(
             f"    COALESCE(NULLIF(TRIM(m.\"ZONE_NAME\"), ''), '-') AS \"ZONE_NAME\",\n"
             f"    COALESCE(NULLIF(TRIM(m.\"CIRCLE_NAME\"), ''), '-') AS \"CIRCLE_NAME\",\n"
             f"    COALESCE(NULLIF(TRIM(m.\"DIVISION_NAME\"), ''), '-') AS \"DIVISION_NAME\",\n"
-            f"{load_kw_line}"
+            f"{derived_lines}"
             f"    d.*\n"
-            f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d\n"
+            f"FROM {read_expr} d\n"
             f"LEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
         )
     else:
         view_sql = (
             f"CREATE OR REPLACE VIEW master_data AS\n"
             f"SELECT\n"
-            f"{load_kw_line}"
+            f"{derived_lines}"
             f"    d.*\n"
-            f"FROM read_csv_auto([{escaped}], all_varchar=true, quote='\"', escape='\"'{union_opt}) d"
+            f"FROM {read_expr} d"
         )
     try:
         con.execute(view_sql)

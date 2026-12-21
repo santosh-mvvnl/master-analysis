@@ -19,6 +19,8 @@ import csv
 import ctypes
 import difflib
 import gzip
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -79,7 +81,15 @@ DISCOM_PREFIX_MAP = {"DIV1": "PVVNL", "DIV2": "DVVNL", "DIV3": "MVVNL", "DIV4": 
 LOAD_UNIT_TO_KW_FACTORS = {"KW": 1.0, "KVA": 0.9, "BHP": 0.746}
 DERIVED_ADMIN_COLUMNS = ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"]
 DERIVED_LOAD_COLUMNS = ["LOAD_KW"]
-ALL_DERIVED_COLUMNS = DERIVED_ADMIN_COLUMNS + DERIVED_LOAD_COLUMNS
+DERIVED_BUCKET_COLUMNS = ["ARREAR_BUCKET"]
+ALL_DERIVED_COLUMNS = DERIVED_ADMIN_COLUMNS + DERIVED_LOAD_COLUMNS + DERIVED_BUCKET_COLUMNS
+ARREAR_BUCKET_THRESHOLDS = tuple(
+    sorted(float(x.strip()) for x in os.getenv("ARREAR_BUCKET_THRESHOLDS", "10000,50000,100000").split(",") if x.strip())
+)
+PARQUET_DIR_NAME = "Parquet"
+PARQUET_MANIFEST_NAME = "manifest.json"
+PARQUET_COMPRESSION = os.getenv("PARQUET_COMPRESSION", "ZSTD").upper()
+SAVED_QUERIES_PATH = Path(__file__).resolve().parent / "cache" / "saved_queries.json"
 ADMIN_JOIN_FIELDS = {"DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME", "DISTRICT"}
 
 NUMERIC_COLUMNS = {
@@ -201,11 +211,39 @@ def load_kw_expr() -> str:
     return f"CASE {whens} ELSE NULL END"
 
 
+def arrear_bucket_expr() -> str:
+    amt = 'TRY_CAST(TRIM(d."TOTAL_OUTSTANDING") AS DOUBLE)'
+    m = escape_sql_lit(MISSING_LABEL)
+    if not ARREAR_BUCKET_THRESHOLDS:
+        return f"CASE WHEN {amt} IS NULL THEN {m} ELSE 'All' END"
+    parts = [f"WHEN {amt} IS NULL THEN {m}", f"WHEN {amt} <= 0 THEN '0 or Credit'"]
+    prev = 0.0
+    for th in ARREAR_BUCKET_THRESHOLDS:
+        p_lbl = format_in(int(prev), 0) if prev.is_integer() else format_in(prev, 2)
+        t_lbl = format_in(int(th), 0) if th.is_integer() else format_in(th, 2)
+        lbl = f"<= {t_lbl}" if prev == 0.0 else f"{p_lbl} - {t_lbl}"
+        parts.append(f"WHEN {amt} <= {th:g} THEN {escape_sql_lit(lbl)}")
+        prev = th
+    f_lbl = format_in(int(prev), 0) if prev.is_integer() else format_in(prev, 2)
+    parts.append(f"ELSE {escape_sql_lit(f'> {f_lbl}')}")
+    return f"CASE {' '.join(parts)} END"
+
+
+def read_expr_for_files(file_list: Sequence[str], union_by_name: bool = False) -> str:
+    files_sql = "[" + ", ".join(escape_sql_lit(f.replace("\\", "/")) for f in file_list) + "]"
+    u_opt = ", union_by_name=true" if union_by_name else ""
+    if file_list and all(f.lower().endswith(".parquet") for f in file_list):
+        return f"read_parquet({files_sql}{u_opt})"
+    return f"read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"'{u_opt})"
+
+
 def field_expr(col: str) -> str:
     u = col.upper()
     m = escape_sql_lit(MISSING_LABEL)
     if u == "LOAD_KW":
         return load_kw_expr()
+    if u == "ARREAR_BUCKET":
+        return arrear_bucket_expr()
     if u in {"ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"}:
         return f"COALESCE(NULLIF(TRIM(m.{quote_ident(u)}), ''), {m})"
     if u == "DISTRICT":
@@ -440,7 +478,11 @@ def parse_values(raw_values: str) -> List[Dict[str, str]]:
     return specs
 
 
-def build_where(filters: Sequence[Dict[str, Any]], custom_where: Optional[str]) -> Tuple[str, List[Any]]:
+def build_where(
+    filters: Sequence[Dict[str, Any]],
+    custom_where: Optional[str],
+    case_insensitive: bool = False,
+) -> Tuple[str, List[Any]]:
     clauses: List[str] = []
     params: List[Any] = []
     for f in filters:
@@ -448,10 +490,14 @@ def build_where(filters: Sequence[Dict[str, Any]], custom_where: Optional[str]) 
         op = str(f.get("op", "IN")).upper()
         val = f.get("value")
         if op == "=":
-            clauses.append(f"{expr} = ?")
+            clauses.append(
+                f"UPPER(TRIM(CAST({expr} AS VARCHAR))) = UPPER(TRIM(?))" if case_insensitive else f"{expr} = ?"
+            )
             params.append(str(val))
         elif op == "!=":
-            clauses.append(f"{expr} != ?")
+            clauses.append(
+                f"UPPER(TRIM(CAST({expr} AS VARCHAR))) != UPPER(TRIM(?))" if case_insensitive else f"{expr} != ?"
+            )
             params.append(str(val))
         elif op in {"IN", "NOT IN"}:
             vals = list(val) if isinstance(val, (list, tuple, set)) else [val]
@@ -459,8 +505,12 @@ def build_where(filters: Sequence[Dict[str, Any]], custom_where: Optional[str]) 
                 if op == "IN":
                     clauses.append("1 = 0")
                 continue
-            ph = ", ".join("?" for _ in vals)
-            clauses.append(f"{expr} {op} ({ph})")
+            if case_insensitive:
+                ph = ", ".join("UPPER(TRIM(?))" for _ in vals)
+                clauses.append(f"UPPER(TRIM(CAST({expr} AS VARCHAR))) {op} ({ph})")
+            else:
+                ph = ", ".join("?" for _ in vals)
+                clauses.append(f"{expr} {op} ({ph})")
             params.extend(str(x) for x in vals)
         elif op in {">=", "<=", ">", "<"}:
             clauses.append(f"TRY_CAST({expr} AS DOUBLE) {op} ?")
@@ -687,7 +737,7 @@ def print_cmd_summary_table(
     for i, c_name in enumerate(cols):
         if c_name in row_fields:
             gt_row.append("GRAND TOTAL" if i == 0 else "")
-        elif pd.api.types.is_numeric_dtype(summary_df[c_name]):
+        elif pd.api.types.is_numeric_dtype(summary_df[c_name]) and not c_name.startswith("Collection Efficiency") and not c_name.startswith("Avg "):
             gt_row.append(_fmt(summary_df[c_name].sum(), c_name))
         else:
             gt_row.append("")
@@ -870,7 +920,7 @@ def export_summary_xlsx(
     for i, c_name in enumerate(cols):
         if c_name in row_fields:
             gt_vals.append("GRAND TOTAL" if i == 0 else "")
-        elif pd.api.types.is_numeric_dtype(df[c_name]):
+        elif pd.api.types.is_numeric_dtype(df[c_name]) and not c_name.startswith("Collection Efficiency") and not c_name.startswith("Avg "):
             gt_vals.append(df[c_name].sum())
         else:
             gt_vals.append("")
@@ -1067,12 +1117,256 @@ def compute_dynamic_limits(
     }
 
 
+def _is_nonempty_data_file(fp: str) -> bool:
+    try:
+        sz = os.path.getsize(fp)
+        if sz == 0:
+            return False
+        if fp.lower().endswith(".parquet"):
+            return True
+        if fp.lower().endswith(".gz") and sz <= 1024:
+            with gzip.open(fp, "rb") as fh:
+                return len(fh.read(1)) > 0
+        return True
+    except OSError:
+        return True
+
+
+def _target_pq_path(src_file: str, src_root: Path, pq_dir: Path) -> Path:
+    sf = Path(src_file).resolve()
+    try:
+        rel = sf.relative_to(src_root.resolve())
+    except ValueError:
+        rel = Path(sf.name)
+    nm = rel.name
+    for suf in (".csv.gz", ".csv", ".gz", ".xlsx", ".xls", ".xlsm"):
+        if nm.lower().endswith(suf):
+            nm = nm[: -len(suf)]
+            break
+    return pq_dir / rel.parent / f"{nm}.parquet"
+
+
+def inspect_parquet_cache_cli(
+    src_dir: str,
+    src_files: Sequence[str],
+    con: Optional[duckdb.DuckDBPyConnection] = None,
+    deep_validate: bool = False,
+) -> Dict[str, Any]:
+    src_root = Path(src_dir).resolve()
+    pq_dir = src_root / PARQUET_DIR_NAME
+    man_path = pq_dir / PARQUET_MANIFEST_NAME
+    manifest_valid = False
+    entries: Dict[str, Dict[str, Any]] = {}
+    if man_path.is_file():
+        try:
+            data = json.loads(man_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+                entries = data["entries"]
+                manifest_valid = True
+        except Exception:
+            manifest_valid = False
+
+    valid, new_f, mod_f, miss_f, corr_f, empty_f = [], [], [], [], [], []
+    src_to_pq: Dict[str, str] = {}
+    src_bytes = pq_bytes = 0
+    for sf in src_files:
+        k = os.path.normcase(os.path.abspath(sf))
+        try:
+            st_i = os.stat(sf)
+            sz, mt = int(st_i.st_size), round(float(st_i.st_mtime), 6)
+        except OSError:
+            miss_f.append(sf)
+            continue
+        src_bytes += sz
+        if not _is_nonempty_data_file(sf):
+            empty_f.append(sf)
+            continue
+        ent = entries.get(k)
+        if not ent:
+            new_f.append(sf)
+            continue
+        if ent.get("status") == "empty_skipped":
+            empty_f.append(sf)
+            continue
+        if int(ent.get("source_size", -1)) != sz or abs(float(ent.get("source_mtime", -1.0)) - mt) > 1e-3:
+            mod_f.append(sf)
+            continue
+        pq_p = Path(str(ent.get("parquet_path") or _target_pq_path(sf, src_root, pq_dir)))
+        if not pq_p.is_file() or pq_p.stat().st_size == 0:
+            miss_f.append(sf)
+            continue
+        if deep_validate and con is not None:
+            try:
+                cnt = int(con.execute(f"SELECT COUNT(*) FROM read_parquet({escape_sql_lit(str(pq_p).replace(os.sep, '/'))})").fetchone()[0])
+                if ent.get("record_count") is not None and int(ent["record_count"]) != cnt:
+                    corr_f.append(sf)
+                    continue
+            except Exception:
+                corr_f.append(sf)
+                continue
+        valid.append(sf)
+        src_to_pq[sf] = str(pq_p)
+        pq_bytes += int(pq_p.stat().st_size)
+
+    try:
+        free_b = shutil.disk_usage(pq_dir if pq_dir.exists() else src_root).free
+    except OSError:
+        free_b = 0
+
+    ready = pq_dir.is_dir() and manifest_valid and not (new_f or mod_f or miss_f or corr_f) and len(valid) == (len(src_files) - len(empty_f))
+    return {
+        "parquet_dir": str(pq_dir),
+        "manifest_path": str(man_path),
+        "exists": pq_dir.is_dir(),
+        "manifest_valid": manifest_valid,
+        "valid": valid,
+        "new": new_f,
+        "modified": mod_f,
+        "missing": miss_f,
+        "corrupted": corr_f,
+        "empty": empty_f,
+        "src_to_pq": src_to_pq,
+        "entries": entries,
+        "src_bytes": src_bytes,
+        "pq_bytes": pq_bytes,
+        "free_bytes": free_b,
+        "ready": ready,
+    }
+
+
+def build_parquet_cache_cli(
+    con: duckdb.DuckDBPyConnection,
+    src_dir: str,
+    src_files: Sequence[str],
+    compression: str = PARQUET_COMPRESSION,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    src_root = Path(src_dir).resolve()
+    pq_dir = src_root / PARQUET_DIR_NAME
+    pq_dir.mkdir(parents=True, exist_ok=True)
+    rep = inspect_parquet_cache_cli(src_dir, src_files, con=con, deep_validate=False)
+    entries = dict(rep["entries"])
+    comp = compression if compression in {"ZSTD", "SNAPPY", "GZIP", "UNCOMPRESSED"} else "ZSTD"
+    for ef in rep["empty"]:
+        try:
+            st_i = os.stat(ef)
+            entries[os.path.normcase(os.path.abspath(ef))] = {
+                "source_path": ef, "source_name": os.path.basename(ef),
+                "source_size": int(st_i.st_size), "source_mtime": round(float(st_i.st_mtime), 6),
+                "parquet_path": "", "parquet_size": 0, "record_count": 0,
+                "status": "empty_skipped", "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+        except OSError:
+            pass
+    todo = rep["new"] + rep["modified"] + rep["missing"] + rep["corrupted"]
+    converted = rows_total = 0
+    for idx, sf in enumerate(todo, 1):
+        out_pq = _target_pq_path(sf, src_root, pq_dir)
+        out_pq.parent.mkdir(parents=True, exist_ok=True)
+        tmp_pq = out_pq.with_suffix(".parquet.tmp")
+        if tmp_pq.exists():
+            tmp_pq.unlink()
+        st_i = os.stat(sf)
+        src_lit = escape_sql_lit(sf.replace("\\", "/"))
+        tmp_lit = escape_sql_lit(str(tmp_pq).replace("\\", "/"))
+        con.execute(
+            f"COPY (SELECT * FROM read_csv_auto([{src_lit}], all_varchar=true, quote='\"', escape='\"')) "
+            f"TO {tmp_lit} (FORMAT PARQUET, COMPRESSION {comp})"
+        )
+        n_rows = int(con.execute(f"SELECT COUNT(*) FROM read_parquet({tmp_lit})").fetchone()[0])
+        os.replace(tmp_pq, out_pq)
+        entries[os.path.normcase(os.path.abspath(sf))] = {
+            "source_path": sf, "source_name": os.path.basename(sf),
+            "source_size": int(st_i.st_size), "source_mtime": round(float(st_i.st_mtime), 6),
+            "parquet_path": str(out_pq), "parquet_size": int(out_pq.stat().st_size),
+            "record_count": n_rows, "status": "valid", "compression": comp,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        converted += 1
+        rows_total += n_rows
+        print(f"  [CACHE {idx}/{len(todo)}] {os.path.basename(sf)} -> {out_pq.name} ({format_in(n_rows)} rows)")
+
+    man_path = pq_dir / PARQUET_MANIFEST_NAME
+    tmp_man = man_path.with_suffix(".json.tmp")
+    tmp_man.write_text(json.dumps({
+        "version": 1, "source_dir": str(src_root), "parquet_dir": str(pq_dir),
+        "compression": comp, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "entries": entries,
+    }, indent=2), encoding="utf-8")
+    os.replace(tmp_man, man_path)
+    post = inspect_parquet_cache_cli(src_dir, src_files, con=con, deep_validate=False)
+    print(
+        f"[CACHE DONE] Converted: {converted} | Reused: {len(rep['valid'])} | Empty skipped: {len(rep['empty'])} | "
+        f"Rows: {format_in(rows_total)} | Cache size: {format_in(post['pq_bytes'] / (1024**2), 2)} MB | {time.perf_counter() - t0:.2f}s"
+    )
+    return post
+
+
+def append_audit_sheet_cli(xlsx_path: Path, audit_meta: Dict[str, Any]) -> None:
+    if not xlsx_path.is_file():
+        return
+    wb = openpyxl.load_workbook(xlsx_path)
+    if "Export Audit" in wb.sheetnames:
+        del wb["Export Audit"]
+    ws = wb.create_sheet("Export Audit")
+    ws.append(["Audit Field", "Value"])
+    for k, v in audit_meta.items():
+        ws.append([str(k), json.dumps(v, default=str) if isinstance(v, (dict, list)) else str(v)])
+    ws.column_dimensions["A"].width = 30
+    ws.column_dimensions["B"].width = 76
+    wb.save(xlsx_path)
+
+
+def plan_batches_cli(file_list: Sequence[str], target_mb: float) -> List[List[str]]:
+    """Splits files into RAM-scaled batches matching Rule #14.12."""
+    cap = max(32.0, float(target_mb or 200.0))
+    batches: List[List[str]] = []
+    cur: List[str] = []
+    cur_mb = 0.0
+    for f in file_list:
+        try:
+            sz_mb = os.path.getsize(f) / (1024 * 1024)
+        except OSError:
+            sz_mb = 16.0
+        if cur and (cur_mb + sz_mb) > cap:
+            batches.append(cur)
+            cur = [f]
+            cur_mb = sz_mb
+        else:
+            cur.append(f)
+            cur_mb += sz_mb
+    if cur:
+        batches.append(cur)
+    return batches or [list(file_list)]
+
+
+def apply_derived_kpis_cli(df: pd.DataFrame, val_specs: Sequence[Dict[str, str]]) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = df.copy()
+    cnt_lbl = next((s["label"] for s in val_specs if "COUNT" in s["agg"].upper() and "DISTINCT" not in s["agg"].upper() and s["label"] in out.columns), None)
+    if cnt_lbl:
+        tot = float(pd.to_numeric(out[cnt_lbl], errors="coerce").fillna(0).sum())
+        if tot > 0:
+            out["% Share of Consumers"] = (pd.to_numeric(out[cnt_lbl], errors="coerce").fillna(0) / tot * 100.0).round(2)
+    b_lbl = next((s["label"] for s in val_specs if s["field"].upper() == "BILLED_AMOUNT" and "SUM" in s["agg"].upper() and s["label"] in out.columns), None)
+    p_lbl = next((s["label"] for s in val_specs if s["field"].upper() in {"TOTAL_PAY_AMT", "PAY_AMT"} and "SUM" in s["agg"].upper() and s["label"] in out.columns), None)
+    if b_lbl and p_lbl:
+        out["Collection Efficiency (%)"] = (
+            pd.to_numeric(out[p_lbl], errors="coerce") / pd.to_numeric(out[b_lbl], errors="coerce").replace(0, pd.NA) * 100.0
+        ).astype("Float64").round(2)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="UPPCL Master Billing Dynamic Pivot (Standalone CLI)")
     parser.add_argument("--input", default="", help="Path to master data directory (prompts interactively if omitted)")
     parser.add_argument("--mapping", default="", help="Path to division mapping .xlsx (prompts interactively if omitted)")
     parser.add_argument("--no-mapping", action="store_true", help="Skip division mapping workbook (raw columns only)")
     parser.add_argument("--no-gui", action="store_true", help="Force CMD text-input prompts instead of OS picker dialogs")
+    pq_grp = parser.add_mutually_exclusive_group()
+    pq_grp.add_argument("--no-cache", action="store_true", help="Rule #15 Option 1: Continue without Parquet (original source files)")
+    pq_grp.add_argument("--build-cache", action="store_true", help="Rule #15 Option 2: Build/refresh Parquet cache in <input>/Parquet/")
+    pq_grp.add_argument("--use-cache", action="store_true", help="Rule #15 Option 3: Validate and use existing Parquet cache")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT_DIR), help="Output directory (default: ./output)")
     parser.add_argument("--discom", default="", help="Comma-separated DISCOMs (e.g. KESCO,MVVNL)")
     parser.add_argument("--division", default="", help="Comma-separated DIV_CODE values")
@@ -1082,7 +1376,14 @@ def main() -> int:
     parser.add_argument("--values", default="ACCT_ID:COUNT,BILLED_AMOUNT:SUM", help="Metrics as FIELD:AGG,...")
     parser.add_argument("--filter", action="append", default=[], help="Repeatable filter FIELD=VAL1,VAL2")
     parser.add_argument("--where", default="", help="Optional read-only SQL WHERE predicate")
+    parser.add_argument("--case-insensitive", action="store_true", help="Case-insensitive text filter matching (UPPER/TRIM)")
     parser.add_argument("--ask", default="", help="Natural language criteria & result request (auto-generates SQL)")
+    parser.add_argument("--sql", default="", help="Direct read-only DuckDB SQL query against `master_data` view")
+    parser.add_argument("--sql-file", default="", help="Path to file containing read-only DuckDB SQL query")
+    parser.add_argument("--preset", default="", help="Load a saved query preset name from cache/saved_queries.json")
+    parser.add_argument("--save-preset", default="", help="Save current NL/pivot query under this preset name")
+    parser.add_argument("--audit", action="store_true", help="Run Data Quality & Completeness Audit and export CSV")
+    parser.add_argument("--compare-input", default="", help="Optional previous-period folder for Month-over-Month comparison")
     parser.add_argument("--no-nl", action="store_true", help="Skip interactive natural language prompt")
     parser.add_argument("--split-csv", action="store_true", help="Also export separate consumer-wise CSV per summary group")
     parser.add_argument("--format", default="csv", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format (default: consumer-wise csv)")
@@ -1162,6 +1463,73 @@ def main() -> int:
     con.execute("SET enable_external_file_cache = false;")
     con.execute("SET preserve_insertion_order = false;")
 
+    # Rule #15.2: Mandatory 3-option Parquet Processing Mode selection immediately after source validation
+    pq_rep = inspect_parquet_cache_cli(selected_input, files, con=con, deep_validate=False)
+    parquet_mode = ""
+    if args.no_cache:
+        parquet_mode = "no_cache"
+    elif args.build_cache:
+        parquet_mode = "build_cache"
+    elif args.use_cache:
+        parquet_mode = "use_cache"
+    else:
+        print(
+            "\n[PARQUET PROCESSING MODE] (Rule #15)\n"
+            f"  Source: {selected_input} ({format_in(len(files))} files, {format_in(pq_rep['src_bytes'] / (1024**2), 2)} MB)\n"
+            f"  Parquet folder: {pq_rep['parquet_dir']} "
+            f"(exists={'Yes' if pq_rep['exists'] else 'No'}, valid={len(pq_rep['valid'])}, "
+            f"new={len(pq_rep['new'])}, modified={len(pq_rep['modified'])}, missing={len(pq_rep['missing'])})\n"
+            "  1. Continue Without Parquet (Use Original Source Data) [Default]\n"
+            "  2. Build / Refresh Parquet Files\n"
+            "  3. Use Existing Parquet Files\n"
+            "  C. Cancel"
+        )
+        while True:
+            try:
+                ch = input("Select processing mode [1/2/3/C] (Enter = 1): ").strip().lower()
+            except EOFError:
+                print("[CANCELLED] No Parquet processing mode selected.")
+                con.close()
+                return 0
+            if ch in {"", "1"}:
+                parquet_mode = "no_cache"
+                break
+            if ch == "2":
+                parquet_mode = "build_cache"
+                break
+            if ch == "3":
+                parquet_mode = "use_cache"
+                break
+            if ch in {"c", "cancel", "q", "quit"}:
+                print("[CANCELLED] Parquet processing mode selection cancelled by user.")
+                con.close()
+                return 0
+            print("  Please enter 1, 2, 3, or C.")
+
+    if parquet_mode == "build_cache":
+        pq_rep = build_parquet_cache_cli(con, selected_input, files)
+        files = [pq_rep["src_to_pq"][f] for f in files if f in pq_rep["src_to_pq"]]
+    elif parquet_mode == "use_cache":
+        pq_rep = inspect_parquet_cache_cli(selected_input, files, con=con, deep_validate=True)
+        if not pq_rep["ready"]:
+            print(
+                f"[WARN] Existing Parquet cache is incomplete/outdated/invalid "
+                f"(new={len(pq_rep['new'])}, modified={len(pq_rep['modified'])}, "
+                f"missing={len(pq_rep['missing'])}, corrupted={len(pq_rep['corrupted'])})."
+            )
+            try:
+                ans = input("Refresh affected Parquet files now? [y/N]: ").strip().lower()
+            except EOFError:
+                ans = "n"
+            if ans in {"y", "yes"}:
+                pq_rep = build_parquet_cache_cli(con, selected_input, files)
+            else:
+                print("[CANCELLED] Declined Parquet cache repair; exiting without falling back to original CSVs.")
+                con.close()
+                return 0
+        files = [pq_rep["src_to_pq"][f] for f in files if f in pq_rep["src_to_pq"]]
+    print(f"[AUDIT] Processing mode: {parquet_mode} | Active files: {format_in(len(files))} | Free disk: {format_in(pq_rep['free_bytes'] / (1024**3), 1)} GiB")
+
     mapped = register_mapping(con, selected_mapping) if selected_mapping else 0
     if not selected_mapping:
         con.execute(
@@ -1170,19 +1538,7 @@ def main() -> int:
         )
     print(f"[INFO] Division mappings loaded: {format_in(mapped)}")
 
-    def _is_nonempty_csv(fp: str) -> bool:
-        try:
-            sz = os.path.getsize(fp)
-            if sz == 0:
-                return False
-            if fp.lower().endswith(".gz") and sz <= 1024:
-                with gzip.open(fp, "rb") as fh:
-                    return len(fh.read(1)) > 0
-            return True
-        except OSError:
-            return True
-
-    nonempty_files = [f for f in files if _is_nonempty_csv(f)]
+    nonempty_files = [f for f in files if _is_nonempty_data_file(f)]
     skipped_empty = len(files) - len(nonempty_files)
     if skipped_empty:
         print(f"[INFO] Skipped {format_in(skipped_empty)} empty 0-row file(s) from scan.")
@@ -1191,16 +1547,111 @@ def main() -> int:
         return 1
     files = nonempty_files
 
-    files_sql = "[" + ", ".join(escape_sql_lit(f) for f in files) + "]"
+    data_read_expr = read_expr_for_files(files)
     ask_prompt = args.ask.strip()
-    explicit_pivot_flags = {"--ask", "--rows", "--col", "--values", "--filter", "--where"}
+    explicit_pivot_flags = {"--ask", "--rows", "--col", "--values", "--filter", "--where", "--sql", "--sql-file", "--preset"}
     has_explicit_pivot = any(a.split("=", 1)[0] in explicit_pivot_flags for a in sys.argv[1:])
     interactive_nl = False
     ask_limit: Optional[int] = None
-    desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') LIMIT 0").fetchall()]
+    desc_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM {data_read_expr} LIMIT 0").fetchall()]
     avail_cols = list(dict.fromkeys(ALL_DERIVED_COLUMNS + desc_cols))
 
-    if not ask_prompt and not args.no_nl and not has_explicit_pivot:
+    # Optional --audit (Data Quality & Completeness Audit)
+    if args.audit:
+        t_au = time.perf_counter()
+        tot_r = int(con.execute(f"SELECT COUNT(*) FROM {data_read_expr}").fetchone()[0])
+        dist_a = int(con.execute(f'SELECT COUNT(DISTINCT NULLIF(TRIM(CAST("ACCT_ID" AS VARCHAR)), \'\')) FROM {data_read_expr}').fetchone()[0]) if "ACCT_ID" in desc_cols else 0
+        dup_a = max(0, tot_r - dist_a) if "ACCT_ID" in desc_cols else 0
+        unmap_cnt = 0
+        if selected_mapping and "DIV_CODE" in desc_cols:
+            unmap_cnt = int(con.execute(
+                f'SELECT COUNT(DISTINCT UPPER(TRIM(CAST(d."DIV_CODE" AS VARCHAR)))) FROM {data_read_expr} d '
+                f'LEFT JOIN div_map m ON UPPER(TRIM(CAST(d."DIV_CODE" AS VARCHAR))) = m."DIV_CODE" '
+                f'WHERE m."DIV_CODE" IS NULL AND NULLIF(TRIM(CAST(d."DIV_CODE" AS VARCHAR)), \'\') IS NOT NULL'
+            ).fetchone()[0])
+        audit_csv = out_dir / f"data_quality_audit_{stamp}.csv"
+        pd.DataFrame([{
+            "Source": selected_input, "Mode": parquet_mode, "Total Files": len(files) + skipped_empty,
+            "Skipped Empty": skipped_empty, "Total Rows": tot_r, "Distinct ACCT_ID": dist_a,
+            "Duplicate ACCT_ID": dup_a, "Unmapped DIV_CODE": unmap_cnt, "Elapsed Sec": round(time.perf_counter() - t_au, 2),
+        }]).to_csv(audit_csv, index=False)
+        print(f"[AUDIT REPORT] Rows={format_in(tot_r)} | Empty={skipped_empty} | Dup ACCT_ID={format_in(dup_a)} | Unmapped DIV={unmap_cnt} -> {audit_csv}")
+
+    # Optional --compare-input (Month-over-Month comparison)
+    if args.compare_input.strip():
+        prev_dir = args.compare_input.strip().strip('"').strip("'")
+        if not os.path.isdir(prev_dir):
+            print(f"[ERROR] --compare-input folder does not exist: {prev_dir}", file=sys.stderr)
+            return 1
+        prev_files = [f for f in scan_files(prev_dir, discoms, divisions, args.limit_files or None) if _is_nonempty_data_file(f)]
+        if prev_files:
+            prev_expr = read_expr_for_files(prev_files)
+            def _mom_agg(expr_src: str, sfx: str) -> pd.DataFrame:
+                p_cols = {str(r[0]).upper() for r in con.execute(f"DESCRIBE SELECT * FROM {expr_src} LIMIT 0").fetchall()}
+                def _ns(col: str, al: str) -> str:
+                    return f'COALESCE(SUM(TRY_CAST(d.{quote_ident(col)} AS DOUBLE)), 0) AS "{al}"' if col in p_cols else f'CAST(0 AS DOUBLE) AS "{al}"'
+                return con.execute(
+                    f'SELECT {field_expr("DISCOM")} AS "DISCOM", COUNT(*) AS "Consumers_{sfx}", '
+                    f'{_ns("BILLED_AMOUNT", f"Billed_{sfx}")}, '
+                    f'{_ns("TOTAL_PAY_AMT", f"Paid_{sfx}")}, '
+                    f'{_ns("TOTAL_OUTSTANDING", f"Outstanding_{sfx}")} '
+                    f'FROM {expr_src} d LEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE" GROUP BY 1 ORDER BY 1'
+                ).df()
+            mom_df = pd.merge(_mom_agg(data_read_expr, "Curr"), _mom_agg(prev_expr, "Prev"), on="DISCOM", how="outer").fillna(0)
+            mom_df["Consumers_Diff"] = mom_df["Consumers_Curr"] - mom_df["Consumers_Prev"]
+            mom_csv = out_dir / f"mom_comparison_{stamp}.csv"
+            mom_df.to_csv(mom_csv, index=False)
+            print(f"[MoM] Exported comparison ({len(mom_df)} DISCOMs) -> {mom_csv}")
+
+    # Optional direct --sql / --sql-file mode
+    direct_sql = args.sql.strip()
+    if args.sql_file.strip():
+        sql_fp = Path(args.sql_file.strip().strip('"'))
+        if not sql_fp.is_file():
+            print(f"[ERROR] SQL file not found: {sql_fp}", file=sys.stderr)
+            return 1
+        direct_sql = sql_fp.read_text(encoding="utf-8").strip()
+    if direct_sql:
+        if direct_sql.endswith(";"):
+            direct_sql = direct_sql[:-1].strip()
+        if _FORBIDDEN_PRED_RE.search(direct_sql) or not re.match(r"^(?:SELECT|WITH)\b", direct_sql, re.IGNORECASE):
+            print("[ERROR] Only safe read-only SELECT/WITH SQL queries are allowed.", file=sys.stderr)
+            return 1
+        has_lk = {"LOAD", "LOAD_UNIT"}.issubset({c.upper() for c in desc_cols})
+        has_ab = "TOTAL_OUTSTANDING" in {c.upper() for c in desc_cols}
+        d_lines = (f"    {load_kw_expr()} AS \"LOAD_KW\",\n" if has_lk else "") + (f"    {arrear_bucket_expr()} AS \"ARREAR_BUCKET\",\n" if has_ab else "")
+        con.execute(
+            f"CREATE OR REPLACE VIEW master_data AS\nSELECT\n"
+            f"    {field_expr('DISCOM')} AS \"DISCOM\",\n"
+            f"    {field_expr('ZONE_NAME')} AS \"ZONE_NAME\",\n"
+            f"    {field_expr('CIRCLE_NAME')} AS \"CIRCLE_NAME\",\n"
+            f"    {field_expr('DIVISION_NAME')} AS \"DIVISION_NAME\",\n"
+            f"{d_lines}    d.*\nFROM {data_read_expr} d\n"
+            f"LEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
+        )
+        t_sq = time.perf_counter()
+        sq_df = con.execute(direct_sql).df()
+        sq_csv = out_dir / f"custom_sql_result_{stamp}.csv"
+        sq_df.to_csv(sq_csv, index=False)
+        print(f"[SQL RESULT] {format_in(len(sq_df))} row(s) in {time.perf_counter() - t_sq:.2f}s -> {sq_csv}")
+        print(sq_df.head(25).to_string(index=False))
+        con.close()
+        return 0
+
+    # Optional --preset loader
+    if args.preset.strip() and SAVED_QUERIES_PATH.is_file():
+        store = json.loads(SAVED_QUERIES_PATH.read_text(encoding="utf-8"))
+        pr = store.get("presets", {}).get(args.preset.strip())
+        if not pr:
+            print(f"[ERROR] Preset '{args.preset.strip()}' not found in {SAVED_QUERIES_PATH}", file=sys.stderr)
+            return 1
+        row_fields, col_field, val_specs, nl_filters, ask_limit = parse_structured_nl_cli(
+            pr.get("rows", ""), pr.get("cols", ""), pr.get("values", ""), pr.get("filters", ""), avail_cols
+        )
+        filters = list(filters) + nl_filters
+        ask_prompt = f"Preset={args.preset.strip()}"
+        print(f"[PRESET] Loaded '{args.preset.strip()}': Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
+    elif not ask_prompt and not args.no_nl and not has_explicit_pivot:
         interactive_nl = True
         print("\n[NATURAL LANGUAGE PIVOT INPUT] Enter your request in plain English for each section:")
         try:
@@ -1216,6 +1667,15 @@ def main() -> int:
         filters = list(filters) + nl_filters
         ask_prompt = f"Rows={nl_rows_in or 'DISCOM, SUPPLY_TYPE'} | Columns={nl_cols_in or 'none'} | Values={nl_vals_in or 'count of consumers, total billed amount'} | Filters={nl_flts_in or 'none'}"
         print(f"[NL] Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
+        if args.save_preset.strip():
+            SAVED_QUERIES_PATH.parent.mkdir(parents=True, exist_ok=True)
+            st_data = json.loads(SAVED_QUERIES_PATH.read_text(encoding="utf-8")) if SAVED_QUERIES_PATH.is_file() else {"presets": {}, "history": []}
+            st_data.setdefault("presets", {})[args.save_preset.strip()] = {
+                "rows": nl_rows_in, "cols": nl_cols_in, "values": nl_vals_in, "filters": nl_flts_in,
+                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            SAVED_QUERIES_PATH.write_text(json.dumps(st_data, indent=2), encoding="utf-8")
+            print(f"[PRESET] Saved '{args.save_preset.strip()}' -> {SAVED_QUERIES_PATH}")
     elif ask_prompt:
         row_fields, col_field, val_specs, nl_filters, ask_limit = parse_nl_cli(ask_prompt, avail_cols)
         filters = list(filters) + nl_filters
@@ -1225,10 +1685,10 @@ def main() -> int:
     used_fields = {f.upper() for f in row_fields + ([col_field] if col_field else [])}
     used_fields.update(f["field"].upper() for f in filters)
     needs_join = bool(used_fields & ADMIN_JOIN_FIELDS)
-    from_sql = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d"
+    from_sql = f"FROM {data_read_expr} d"
     if needs_join:
         from_sql += '\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"'
-    where_sql, params = build_where(filters, args.where or None)
+    where_sql, params = build_where(filters, args.where or None, case_insensitive=args.case_insensitive)
 
     select_parts = [f"{field_expr(r)} AS {quote_ident(r)}" for r in row_fields]
     group_parts = [field_expr(r) for r in row_fields]
@@ -1261,11 +1721,59 @@ def main() -> int:
         print(f"[SQL]\n{inline_params(pivot_sql, params)}")
 
     t_q = time.perf_counter()
-    raw_df = con.execute(pivot_sql, params).df()
+    can_batch = all("DISTINCT" not in s["agg"].upper() for s in val_specs)
+    batch_target_mb = max(64.0, limits["avail_ram_gib"] * 1024.0 * 0.04)
+    batches = plan_batches_cli(files, batch_target_mb) if can_batch else [list(files)]
+    if can_batch and len(batches) > 1:
+        dim_fields = list(row_fields) + ([col_field] if col_field else [])
+        b_selects = [f"{field_expr(f)} AS {quote_ident(f)}" for f in dim_fields] + ['COUNT(*) AS "__batch_row_count__"']
+        f_selects = [quote_ident(f) for f in dim_fields]
+        for idx, s in enumerate(val_specs):
+            fn, ag, al = s["field"], s["agg"].upper(), quote_ident(s["alias"])
+            tgt = field_expr(fn) if fn.upper() in ALL_DERIVED_COLUMNS else f"d.{quote_ident(fn)}"
+            if "AVG" in ag or "MEAN" in ag:
+                if fn in NUMERIC_COLUMNS:
+                    b_selects.append(f'SUM(TRY_CAST({tgt} AS DOUBLE)) AS "__avg_s_{idx}__"')
+                    b_selects.append(f'COUNT(TRY_CAST({tgt} AS DOUBLE)) AS "__avg_c_{idx}__"')
+                    f_selects.append(f'SUM("__avg_s_{idx}__") / NULLIF(SUM("__avg_c_{idx}__"), 0) AS {al}')
+                else:
+                    b_selects.append(f"COUNT(*) AS {al}")
+                    f_selects.append(f"SUM({al}) AS {al}")
+            elif "COUNT" in ag:
+                b_selects.append(f"COUNT(*) AS {al}")
+                f_selects.append(f"SUM({al}) AS {al}")
+            elif "MIN" in ag:
+                b_selects.append(f"MIN(TRY_CAST({tgt} AS DOUBLE)) AS {al}" if fn in NUMERIC_COLUMNS else f"MIN({tgt}) AS {al}")
+                f_selects.append(f"MIN({al}) AS {al}")
+            elif "MAX" in ag:
+                b_selects.append(f"MAX(TRY_CAST({tgt} AS DOUBLE)) AS {al}" if fn in NUMERIC_COLUMNS else f"MAX({tgt}) AS {al}")
+                f_selects.append(f"MAX({al}) AS {al}")
+            else:
+                b_selects.append(f"SUM(TRY_CAST({tgt} AS DOUBLE)) AS {al}" if fn in NUMERIC_COLUMNS else f"COUNT(*) AS {al}")
+                f_selects.append(f"SUM({al}) AS {al}")
+        gb_b = ", ".join(field_expr(f) for f in dim_fields)
+        partials: List[pd.DataFrame] = []
+        for b_idx, batch in enumerate(batches, 1):
+            b_from = f"FROM {read_expr_for_files(batch)} d" + ('\nLEFT JOIN div_map m ON UPPER(TRIM(d."DIV_CODE")) = m."DIV_CODE"' if needs_join else "")
+            b_sql = f"SELECT {', '.join(b_selects)}\n{b_from}{where_sql}\nGROUP BY {gb_b}"
+            partials.append(con.execute(b_sql, params).df())
+        combined = pd.concat(partials, ignore_index=True) if partials else pd.DataFrame()
+        if combined.empty:
+            raw_df = combined
+            expected_rows = 0
+        else:
+            con.register("_cli_partials", combined)
+            expected_rows = int(con.execute('SELECT COALESCE(SUM("__batch_row_count__"), 0) FROM _cli_partials').fetchone()[0])
+            gb_f = ", ".join(quote_ident(f) for f in dim_fields)
+            raw_df = con.execute(f"SELECT {', '.join(f_selects)} FROM _cli_partials GROUP BY {gb_f} ORDER BY 1").df()
+            con.unregister("_cli_partials")
+        print(f"[INFO] RAM-scaled batched execution completed across {len(batches)} batch(es).")
+    else:
+        raw_df = con.execute(pivot_sql, params).df()
+        expected_rows = int(con.execute(f"SELECT COUNT(*) {from_sql}{where_sql}", params).fetchone()[0])
     if ask_limit and not raw_df.empty and val_specs[0]["alias"] in raw_df.columns:
         raw_df = raw_df.sort_values(by=val_specs[0]["alias"], ascending=False).head(ask_limit)
     q_elapsed = time.perf_counter() - t_q
-    expected_rows = int(con.execute(f"SELECT COUNT(*) {from_sql}{where_sql}", params).fetchone()[0])
     print(f"[INFO] Pivot query complete in {q_elapsed:.2f}s | Source rows: {format_in(expected_rows)} | Groups: {format_in(len(raw_df))}")
 
     # Reshape summary early so both Summary CSV and per-group CSV lists stay 100% consistent
@@ -1276,7 +1784,7 @@ def main() -> int:
         pt["Grand Total"] = pt.sum(axis=1)
         summary_df = pt.reset_index()
     else:
-        summary_df = raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs})
+        summary_df = apply_derived_kpis_cli(raw_df.rename(columns={s["alias"]: s["label"] for s in val_specs}), val_specs)
 
     # Always show formatted Summary Table right in CMD (Indian number grouping, Rule #8)
     print_cmd_summary_table(summary_df, val_specs, row_fields)
@@ -1295,8 +1803,14 @@ def main() -> int:
     print(f"[SUMMARY CSV] Exported {format_in(len(summary_df))} group(s) -> {summary_csv_path} ({time.perf_counter() - t_sc:.2f}s)")
 
     # Helper closures for consumer-wise detail exports
-    detail_from = f"FROM read_csv_auto({files_sql}, all_varchar=true, quote='\"', escape='\"') d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
-    derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in ALL_DERIVED_COLUMNS)
+    detail_from = f"FROM {data_read_expr} d\nLEFT JOIN div_map m ON UPPER(TRIM(d.\"DIV_CODE\")) = m.\"DIV_CODE\""
+    _desc_upper = {c.upper() for c in desc_cols}
+    _detail_derived_cols = [
+        c for c in ALL_DERIVED_COLUMNS
+        if (c != "LOAD_KW" or {"LOAD", "LOAD_UNIT"}.issubset(_desc_upper))
+        and (c != "ARREAR_BUCKET" or "TOTAL_OUTSTANDING" in _desc_upper)
+    ]
+    derived_sel = ", ".join(f"{field_expr(c)} AS {quote_ident(c)}" for c in _detail_derived_cols)
 
     def _export_split_groups(row_links_map: Dict[int, Path]) -> None:
         if summary_df.empty or not row_fields:
@@ -1307,7 +1821,7 @@ def main() -> int:
         print(f"[SPLIT CSV] Exporting {format_in(len(summary_df))} group CSV file(s) -> {groups_dir}")
         for row_idx, row_dict in enumerate(summary_df.to_dict(orient="records")):
             grp_filters = list(filters) + [{"field": rf, "op": "=", "value": str(row_dict[rf])} for rf in row_fields]
-            grp_where, grp_params = build_where(grp_filters, args.where or None)
+            grp_where, grp_params = build_where(grp_filters, args.where or None, case_insensitive=args.case_insensitive)
             grp_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{grp_where}"
             raw_stem = "_".join(str(row_dict[rf]) for rf in row_fields)
             safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_stem).strip("._-")[:90] or f"group_{row_idx + 1}"
@@ -1366,7 +1880,7 @@ def main() -> int:
                 _export_split_groups(row_links)
             elif mode == "slice":
                 sl_filters = list(filters) + extra_flts
-                sl_where, sl_params = build_where(sl_filters, args.where or None)
+                sl_where, sl_params = build_where(sl_filters, args.where or None, case_insensitive=args.case_insensitive)
                 sl_sql = f"SELECT {derived_sel}, d.*\n{detail_from}{sl_where}"
                 safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", req_stem).strip("._-")[:90] or "slice"
                 tmp_sl = out_dir / f"{safe_stem}_{stamp}.csv"
@@ -1428,6 +1942,29 @@ def main() -> int:
         row_links=row_links or None,
     )
     print(f"[SUMMARY] Exported {format_in(len(summary_df))} group(s) -> {summary_path} ({s_elapsed:.2f}s)")
+
+    audit_meta = {
+        "source_dir": selected_input,
+        "mapping_path": selected_mapping or "Skipped",
+        "parquet_mode": parquet_mode,
+        "parquet_dir": pq_rep["parquet_dir"] if parquet_mode != "no_cache" else "N/A (Option 1)",
+        "active_files": len(files),
+        "skipped_empty_files": skipped_empty,
+        "expected_rows": expected_rows,
+        "rows": row_fields,
+        "column_field": col_field or "None",
+        "values": [v["label"] for v in val_specs],
+        "filters": filters,
+        "case_insensitive": bool(args.case_insensitive),
+        "summary_csv": str(summary_csv_path),
+        "detail_list": str(list_path) if list_path else "Skipped",
+        "query_elapsed_sec": round(q_elapsed, 2),
+    }
+    try:
+        append_audit_sheet_cli(summary_path, audit_meta)
+        (Path(str(summary_path) + ".meta.json")).write_text(json.dumps(audit_meta, indent=2, default=str), encoding="utf-8")
+    except Exception as exc:
+        print(f"[WARN] Could not write export audit metadata: {exc}", file=sys.stderr)
 
     con.close()
     print("[DONE] Standalone execution completed successfully.")

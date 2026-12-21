@@ -62,7 +62,9 @@ DISCOMS: List[str] = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
 DERIVED_ADMIN_COLUMNS: List[str] = ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"]
 # Derived electrical load conversion columns matching UPPCL / MRI Analysis rules
 DERIVED_LOAD_COLUMNS: List[str] = ["LOAD_KW"]
-ALL_DERIVED_COLUMNS: List[str] = DERIVED_ADMIN_COLUMNS + DERIVED_LOAD_COLUMNS
+# Derived outstanding/arrear aging bucket column (config-driven thresholds)
+DERIVED_BUCKET_COLUMNS: List[str] = ["ARREAR_BUCKET"]
+ALL_DERIVED_COLUMNS: List[str] = DERIVED_ADMIN_COLUMNS + DERIVED_LOAD_COLUMNS + DERIVED_BUCKET_COLUMNS
 ADMIN_COLUMNS: List[str] = ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIV_CODE", "DIVISION_NAME", "DISTRICT"]
 
 # Explicit set of numeric columns safe to cast to DOUBLE for SUM/AVG/MIN/MAX
@@ -125,7 +127,7 @@ COLUMN_TAXONOMY: Dict[str, List[str]] = {
         "KWHX_CONSUMPTION", "KWHX_OP_RDG", "KWHX_CL_READING",
     ],
     "Billing Assessment & Arrears": [
-        "BILLED_AMOUNT", "CURRENT_ASSESSMENT", "ARREAR", "TOTAL_OUTSTANDING", "LPSC",
+        "BILLED_AMOUNT", "CURRENT_ASSESSMENT", "ARREAR", "TOTAL_OUTSTANDING", "ARREAR_BUCKET", "LPSC",
         "EC", "FC", "ENERGY_AMT", "NON_ENERGY_AMT", "DEMAND_AMT", "MIN_CHARGES",
         "FUEL_SURCHARGE", "LTMETERING_CHARGES", "CAP_CHARGES", "REG_SURCHARGE",
         "REG_SURCHARGE_2", "ELECTRICITY_DUTY", "TARIFF_ADJUSTMENTS", "PROV_ADJUSTMENTS",
@@ -260,10 +262,14 @@ def discover_master_columns(
     if owns_con:
         con = duckdb.connect(database=":memory:")
     try:
-        desc = con.execute(
-            "DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true, quote='\"', escape='\"') LIMIT 0",
-            [file_path.replace("\\", "/")],
-        ).fetchall()
+        fp_norm = file_path.replace("\\", "/")
+        if fp_norm.lower().endswith(".parquet"):
+            desc = con.execute("DESCRIBE SELECT * FROM read_parquet(?) LIMIT 0", [fp_norm]).fetchall()
+        else:
+            desc = con.execute(
+                "DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true, quote='\"', escape='\"') LIMIT 0",
+                [fp_norm],
+            ).fetchall()
         cols = [str(row[0]).strip() for row in desc if row and row[0]]
         if cols:
             return cols, True

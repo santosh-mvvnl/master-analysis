@@ -190,6 +190,7 @@ def test_standalone_script_cli_end_to_end(sample_env):
             str(script),
             "--input", str(data_dir),
             "--no-mapping",
+            "--no-cache",
             "--output", str(out_dir),
             "--rows", "DISCOM,SUPPLY_TYPE",
             "--values", "ACCT_ID:COUNT,BILLED_AMOUNT:SUM",
@@ -323,6 +324,7 @@ def test_rule15_standalone_cancel_and_interactive_cmd(sample_env):
     run_ok = subprocess.run(
         [
             sys.executable, str(script), "--no-gui",
+            "--no-cache",
             "--output", str(out_dir),
             "--rows", "DISCOM",
             "--values", "ACCT_ID:COUNT",
@@ -348,6 +350,7 @@ def test_rule15_standalone_explicit_cli_no_mapping(sample_env):
             sys.executable, str(script),
             "--input", str(data_dir),
             "--no-mapping",
+            "--no-cache",
             "--output", str(out_dir),
             "--rows", "DISCOM",
             "--values", "ACCT_ID:COUNT",
@@ -436,6 +439,7 @@ def test_standalone_ask_nl_end_to_end_with_excel_hyperlink(sample_env):
             sys.executable, str(script),
             "--input", str(data_dir),
             "--no-mapping",
+            "--no-cache",
             "--output", str(out_dir),
             "--ask", "DISCOM and SUPPLY_TYPE wise count of consumers and total billed amount where OPR_FLG is Y",
         ],
@@ -712,7 +716,7 @@ def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
     # Case 1: 4 NL inputs (Rows, Columns, Values, Filters) -> CMD summary -> download KESCO slice -> done
     out_slice = tmp / "standalone_nl_slice"
     proc_slice = subprocess.run(
-        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_slice)],
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-cache", "--no-gui", "--output", str(out_slice)],
         input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\nKESCO\n\n",
         capture_output=True,
         text=True,
@@ -737,7 +741,7 @@ def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
     # Case 2: 4 NL inputs -> CMD summary -> "none" skips list export
     out_no = tmp / "standalone_nl_no"
     proc_no = subprocess.run(
-        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_no)],
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-cache", "--no-gui", "--output", str(out_no)],
         input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\nnone\n",
         capture_output=True,
         text=True,
@@ -754,7 +758,7 @@ def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
     # Case 3: 4 NL inputs -> CMD summary -> "each group" splits per-group CSVs
     out_split = tmp / "standalone_nl_split"
     proc_split = subprocess.run(
-        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_split)],
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-cache", "--no-gui", "--output", str(out_split)],
         input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\neach group\n\n",
         capture_output=True,
         text=True,
@@ -790,3 +794,137 @@ def test_nl_optional_spaces_contains_substring_and_fuzzy_col():
     )
     assert {"field": "OPR_FLG", "op": "=", "value": "y"} in cli_flts
     assert {"field": "MTR_CONFIG_TY_CD", "op": "LIKE", "value": "OA"} in cli_flts
+
+
+def test_rule15_parquet_cache_lifecycle_and_parity(sample_env):
+    """Rule #15: Option 1 creates no Parquet/, Option 2 builds & incrementally refreshes, Option 3 validates & matches 1:1."""
+    import parquet_cache as pc
+
+    con, data_dir, files, _tmp = sample_env
+    pq_dir = pc.resolve_parquet_dir(str(data_dir))
+    assert not pq_dir.exists()
+
+    # Option 1 status check leaves source untouched and creates no Parquet dir
+    rep_before = pc.inspect_cache_status(str(data_dir), files, con=con)
+    assert rep_before.parquet_dir_exists is False
+    assert not pq_dir.exists()
+    assert len(rep_before.new_files) == len(files)
+
+    # Option 2 build cache inside <source_dir>/Parquet/
+    rep_built, stats1 = pc.build_or_refresh_parquet_cache(con, str(data_dir), files, compression="ZSTD", verify_sha256=True)
+    assert pq_dir.is_dir()
+    assert (pq_dir / pc.MANIFEST_FILENAME).is_file()
+    assert stats1["converted_count"] == len(files)
+    assert stats1["reused_count"] == 0
+    assert not stats1["failed_files"]
+    assert rep_built.is_ready_for_use is True
+
+    # Incremental refresh reuses unchanged files (0 reconverted)
+    rep_reused, stats2 = pc.build_or_refresh_parquet_cache(con, str(data_dir), files, compression="ZSTD", verify_sha256=True)
+    assert stats2["converted_count"] == 0
+    assert stats2["reused_count"] == len(files)
+    assert rep_reused.is_ready_for_use is True
+
+    # Option 3 deep validate matches original CSV/CSV.GZ counts 1:1
+    rep_use = pc.inspect_cache_status(str(data_dir), files, con=con, verify_sha256=True, deep_validate_parquet=True)
+    assert rep_use.is_ready_for_use is True
+    pq_files = pc.resolve_active_file_list(files, pc.MODE_USE, rep_use)
+    assert dpe.count_matching_rows(con, files) == dpe.count_matching_rows(con, pq_files)
+
+
+def test_case_insensitive_filters_arrear_bucket_and_extras(sample_env):
+    """Covers case-insensitive filters, ARREAR_BUCKET, saved queries, derived KPIs, DQ audit, MoM & audit JSON."""
+    from dataclasses import replace as dc_replace
+    from config import CONFIG
+    import analytics_extras as ae
+
+    con, data_dir, files, tmp = sample_env
+
+    # Case-sensitive returns 0 for lowercase 'y'; case-insensitive matches 4+
+    cs_cnt = dpe.count_matching_rows(con, files, filters=[{"field": "OPR_FLG", "op": "=", "value": "y"}], config=CONFIG)
+    ci_cfg = dc_replace(CONFIG, case_insensitive_filters=True)
+    ci_cnt = dpe.count_matching_rows(con, files, filters=[{"field": "OPR_FLG", "op": "=", "value": "y"}], config=ci_cfg)
+    assert cs_cnt == 0
+    assert ci_cnt > 0
+
+    # ARREAR_BUCKET derived column works cleanly on data containing TOTAL_OUTSTANDING
+    ab_fp = _create_sample_csv_gz(
+        tmp / "ab_data" / "KESCO" / "KESCO_DIV501011_NOV_2026.csv.gz",
+        [
+            {"ACCT_ID": "1", "DIV_CODE": "DIV501011", "TOTAL_OUTSTANDING": "0"},
+            {"ACCT_ID": "2", "DIV_CODE": "DIV501011", "TOTAL_OUTSTANDING": "5000"},
+            {"ACCT_ID": "3", "DIV_CODE": "DIV501011", "TOTAL_OUTSTANDING": "25000"},
+            {"ACCT_ID": "4", "DIV_CODE": "DIV501011", "TOTAL_OUTSTANDING": "150000"},
+        ],
+    )
+    dpe.register_master_data_view(con, [ab_fp], has_mapping=True)
+    bkt_vals = {r[0] for r in con.execute('SELECT DISTINCT "ARREAR_BUCKET" FROM master_data').fetchall()}
+    assert "0 or Credit" in bkt_vals and "<= 10,000" in bkt_vals and "> 1,00,000" in bkt_vals
+
+    # Saved query preset round-trip
+    sq_path = tmp / "saved_queries.json"
+    ae.save_query_preset("TestPreset", {"rows": "DISCOM", "cols": "", "values": "count of consumers", "filters": "OPR_FLG is Y"}, sq_path)
+    loaded = ae.load_saved_queries(sq_path)
+    assert "TestPreset" in loaded["presets"]
+    assert ae.delete_query_preset("TestPreset", sq_path) is True
+
+    # Derived KPIs
+    sum_df = pd.DataFrame([
+        {"DISCOM": "DVVNL", "Count of ACCT_ID": 100, "Sum of BILLED_AMOUNT": 1000.0, "Sum of TOTAL_PAY_AMT": 800.0, "Sum of TOTAL_OUTSTANDING": 2000.0},
+        {"DISCOM": "KESCO", "Count of ACCT_ID": 100, "Sum of BILLED_AMOUNT": 500.0, "Sum of TOTAL_PAY_AMT": 500.0, "Sum of TOTAL_OUTSTANDING": 0.0},
+    ])
+    v_specs = [
+        {"field": "ACCT_ID", "agg": "COUNT", "label": "Count of ACCT_ID", "alias": "Count of ACCT_ID"},
+        {"field": "BILLED_AMOUNT", "agg": "SUM", "label": "Sum of BILLED_AMOUNT", "alias": "Sum of BILLED_AMOUNT"},
+        {"field": "TOTAL_PAY_AMT", "agg": "SUM", "label": "Sum of TOTAL_PAY_AMT", "alias": "Sum of TOTAL_PAY_AMT"},
+        {"field": "TOTAL_OUTSTANDING", "agg": "SUM", "label": "Sum of TOTAL_OUTSTANDING", "alias": "Sum of TOTAL_OUTSTANDING"},
+    ]
+    kpi_df = ae.apply_derived_kpis(sum_df, v_specs)
+    assert float(kpi_df.iloc[0]["% Share of Consumers"]) == pytest.approx(50.0)
+    assert float(kpi_df.iloc[0]["Collection Efficiency (%)"]) == pytest.approx(80.0)
+    assert float(kpi_df.iloc[0]["Avg Dues per Consumer (INR)"]) == pytest.approx(20.0)
+
+    # Data Quality Audit & MoM comparison
+    aud = ae.run_data_quality_audit(con, files, has_mapping=True, config=CONFIG)
+    assert aud["total_rows"] == 5
+    mom = ae.run_mom_comparison(con, files, files, group_field="DISCOM", config=CONFIG)
+    assert not mom.empty and (mom["Consumers_Diff"] == 0).all()
+
+    # Export audit JSON sidecar
+    meta_p = ae.write_export_audit_json(tmp / "dummy.csv", {"parity": "OK", "rows": 5})
+    assert meta_p.is_file()
+
+
+def test_standalone_parquet_cli_audit_and_sql(sample_env):
+    """Rule #15 CLI flags: --build-cache, --use-cache, --audit, --sql, and --case-insensitive."""
+    _con, data_dir, _files, tmp = sample_env
+    script = PROJECT_ROOT / "master_analysis_standalone.py"
+    out_dir = tmp / "cli_pq_out"
+
+    # Option 2: --build-cache + --audit
+    p_build = subprocess.run(
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--build-cache", "--audit", "--no-nl", "--skip-list", "--output", str(out_dir)],
+        capture_output=True, text=True, check=False,
+    )
+    assert p_build.returncode == 0, f"STDOUT:\n{p_build.stdout}\nSTDERR:\n{p_build.stderr}"
+    assert "[CACHE DONE]" in p_build.stdout
+    assert "[AUDIT REPORT]" in p_build.stdout
+    assert (data_dir / "Parquet" / "manifest.json").is_file()
+    assert list(out_dir.glob("*.meta.json"))
+
+    # Option 3: --use-cache + --sql
+    p_sql = subprocess.run(
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--use-cache", "--sql", 'SELECT "DISCOM", COUNT(*) AS cnt FROM master_data GROUP BY 1 ORDER BY 1', "--output", str(out_dir)],
+        capture_output=True, text=True, check=False,
+    )
+    assert p_sql.returncode == 0, f"STDOUT:\n{p_sql.stdout}\nSTDERR:\n{p_sql.stderr}"
+    assert "[SQL RESULT]" in p_sql.stdout
+    assert list(out_dir.glob("custom_sql_result_*.csv"))
+
+    # Interactive cancel at Parquet prompt exits cleanly without starting analytics
+    p_cancel = subprocess.run(
+        [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-gui", "--output", str(out_dir)],
+        input="C\n", capture_output=True, text=True, check=False,
+    )
+    assert p_cancel.returncode == 0
+    assert "[CANCELLED]" in p_cancel.stdout

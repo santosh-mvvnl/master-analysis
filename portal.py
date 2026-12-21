@@ -14,6 +14,7 @@ Complies with Universal Global Rules:
 
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 import html
 import io
 import json
@@ -27,8 +28,30 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from analytics_extras import (
+    append_audit_sheet_to_xlsx,
+    append_query_history,
+    apply_derived_kpis,
+    delete_query_preset,
+    estimate_csv_download_mb,
+    load_saved_queries,
+    run_data_quality_audit,
+    run_mom_comparison,
+    save_query_preset,
+    write_export_audit_json,
+)
 from config import CONFIG, compute_dynamic_resources
 from download_server import register_download_link
+from parquet_cache import (
+    MODE_BUILD,
+    MODE_LABELS,
+    MODE_NONE,
+    MODE_USE,
+    build_or_refresh_parquet_cache,
+    inspect_cache_status,
+    resolve_active_file_list,
+    resolve_parquet_dir,
+)
 from nl_query_builder import (
     EXAMPLE_NL_STRUCTURED,
     format_editable_sql,
@@ -334,19 +357,27 @@ def cached_distinct_values(
     target_field: str,
     other_filters_json: str,
     custom_predicate: str,
+    case_insensitive: bool = False,
 ) -> List[str]:
     """Cached server-side DuckDB distinct lookup with independent exclusion (Rule #12)."""
     other_filters = json.loads(other_filters_json) if other_filters_json else []
+    eff_cfg = dc_replace(CONFIG, case_insensitive_filters=bool(case_insensitive))
     con_local = get_duckdb_connection(db_path=":memory:")
     try:
-        register_division_mapping(con_local, mapping_path, config=CONFIG)
+        if mapping_path:
+            register_division_mapping(con_local, mapping_path, config=eff_cfg)
+        else:
+            con_local.execute(
+                "CREATE OR REPLACE TABLE div_map "
+                "(DIV_CODE VARCHAR, DIVISION_NAME VARCHAR, CIRCLE_NAME VARCHAR, ZONE_NAME VARCHAR, DISCOM VARCHAR, DISTRICT VARCHAR)"
+            )
         return get_distinct_filter_values(
             con_local,
             list(file_tuple),
             target_field=target_field,
             active_filters=other_filters,
             custom_predicate=custom_predicate,
-            config=CONFIG,
+            config=eff_cfg,
         )
     finally:
         con_local.close()
@@ -365,6 +396,8 @@ def _clear_loaded_data_state() -> None:
         "nl_sql_editor",
         "pending_nl_sql_editor",
         "pending_pivot_sync",
+        "dq_audit_result",
+        "mom_result",
     ):
         st.session_state.pop(k, None)
 
@@ -465,6 +498,8 @@ def _render_source_selector_controls(key_ns: str) -> None:
                 return
 
         _clear_loaded_data_state()
+        for _pk in ("confirmed_parquet_mode", "confirmed_cache_report", "parquet_gate_notice", "parquet_needs_confirm_refresh"):
+            st.session_state.pop(_pk, None)
         st.session_state["confirmed_data_dir"] = folder_raw
         st.session_state["confirmed_mapping_path"] = map_raw
         st.session_state["confirmed_skip_mapping"] = bool(st.session_state["src_skip_mapping"])
@@ -539,8 +574,140 @@ else:
     con = st.session_state["duckdb_con"]
     mapping_count = st.session_state.get("mapping_count", 0)
 
+# Rule #15.2: Mandatory 3-option Parquet Usage Selection immediately after source confirmation
+if "confirmed_parquet_mode" not in st.session_state:
+    st.markdown("### Select Parquet Processing Mode (Rule #15)")
+    _all_src_files = catalog_df["filepath"].tolist()
+    _pq_preview = inspect_cache_status(
+        active_data_dir,
+        _all_src_files,
+        con=con,
+        verify_sha256=False,
+        deep_validate_parquet=False,
+    )
+    _src_mb = _pq_preview.total_source_bytes / (1024 * 1024)
+    _pq_mb = _pq_preview.total_parquet_bytes / (1024 * 1024)
+    _free_gib = _pq_preview.free_disk_bytes / (1024 ** 3)
+
+    with st.container(border=True):
+        st.caption(
+            f"**Selected source:** `{active_data_dir}` &nbsp;|&nbsp; "
+            f"**Files:** {format_in(_pq_preview.total_source_files)} ({format_in(_src_mb, 2)} MB) &nbsp;|&nbsp; "
+            f"**Parquet folder:** `{_pq_preview.parquet_dir}` &nbsp;|&nbsp; "
+            f"**Free disk:** {format_in(_free_gib, 1)} GiB"
+        )
+        if _pq_preview.parquet_dir_exists:
+            st.caption(
+                f"**Existing cache:** {format_in(len(_pq_preview.valid_files))} valid | "
+                f"{format_in(len(_pq_preview.new_files))} new | "
+                f"{format_in(len(_pq_preview.modified_files))} modified | "
+                f"{format_in(len(_pq_preview.missing_parquet_files))} missing | "
+                f"{format_in(len(_pq_preview.empty_source_files))} empty | "
+                f"Cache size: {format_in(_pq_mb, 2)} MB"
+            )
+        else:
+            st.caption("**Existing cache:** No `Parquet/` folder exists yet inside the selected source directory.")
+
+        _pq_choice = st.radio(
+            "Choose how DuckDB should process the selected source data:",
+            options=[MODE_NONE, MODE_BUILD, MODE_USE],
+            index=0,  # Option 1 is first and default-highlighted (never auto-selected)
+            format_func=lambda m: MODE_LABELS[m],
+            key="pq_mode_radio",
+        )
+        st.caption(
+            "- **Option 1** runs directly on original CSV/CSV.GZ files without creating or using `Parquet/`.\n"
+            "- **Option 2** creates/incrementally refreshes ZSTD Parquet files inside `<source_dir>/Parquet/` (original files stay untouched).\n"
+            "- **Option 3** strictly validates and uses the existing `<source_dir>/Parquet/` cache (never silently falls back to Option 1)."
+        )
+        if st.session_state.get("parquet_gate_notice"):
+            st.warning(st.session_state["parquet_gate_notice"])
+
+        pb1, pb2, pb3 = st.columns([2, 2, 1.2])
+        with pb1:
+            _confirm_pq = st.button("Confirm Processing Mode", key="btn_confirm_pq", type="primary", use_container_width=True)
+        with pb2:
+            _do_refresh_confirm = False
+            if st.session_state.get("parquet_needs_confirm_refresh"):
+                _do_refresh_confirm = st.button("Refresh Affected Parquet Files", key="btn_refresh_affected_pq", use_container_width=True)
+        with pb3:
+            if st.button("Cancel", key="btn_cancel_pq", use_container_width=True):
+                _clear_loaded_data_state()
+                for _ck in ("confirmed_data_dir", "confirmed_mapping_path", "confirmed_skip_mapping", "confirmed_catalog_df", "parquet_gate_notice", "parquet_needs_confirm_refresh"):
+                    st.session_state.pop(_ck, None)
+                st.rerun()
+
+        if _confirm_pq or _do_refresh_confirm:
+            _eff_mode = MODE_BUILD if _do_refresh_confirm else _pq_choice
+            if _eff_mode == MODE_NONE:
+                st.session_state["confirmed_parquet_mode"] = MODE_NONE
+                st.session_state["confirmed_cache_report"] = _pq_preview
+                st.session_state.pop("parquet_gate_notice", None)
+                st.session_state.pop("parquet_needs_confirm_refresh", None)
+                st.rerun()
+            elif _eff_mode == MODE_BUILD:
+                _pq_prog = st.progress(0.0, text="Preparing incremental Parquet conversion...")
+                try:
+                    def _on_pq_prog(done: int, total: int, fname: str) -> None:
+                        _pq_prog.progress(min(1.0, done / max(1, total)), text=f"Converting {format_in(done)}/{format_in(total)}: {fname}")
+
+                    _updated_rep, _pq_stats = build_or_refresh_parquet_cache(
+                        con=con,
+                        source_dir=active_data_dir,
+                        source_files=_all_src_files,
+                        compression=CONFIG.parquet_compression,
+                        verify_sha256=CONFIG.parquet_verify_sha256,
+                        progress_callback=_on_pq_prog,
+                    )
+                    _pq_prog.empty()
+                    if _pq_stats["failed_files"]:
+                        st.error(
+                            f"{len(_pq_stats['failed_files'])} file(s) failed conversion; original source files were kept untouched. "
+                            f"First error: {_pq_stats['failed_files'][0][1]}"
+                        )
+                    else:
+                        st.session_state["confirmed_parquet_mode"] = MODE_BUILD
+                        st.session_state["confirmed_cache_report"] = _updated_rep
+                        st.session_state["last_parquet_stats"] = _pq_stats
+                        st.session_state.pop("parquet_gate_notice", None)
+                        st.session_state.pop("parquet_needs_confirm_refresh", None)
+                        st.rerun()
+                except Exception as exc:
+                    _pq_prog.empty()
+                    st.error(f"Parquet cache build failed: {exc}")
+            elif _eff_mode == MODE_USE:
+                _deep_rep = inspect_cache_status(
+                    active_data_dir,
+                    _all_src_files,
+                    con=con,
+                    verify_sha256=CONFIG.parquet_verify_sha256,
+                    deep_validate_parquet=True,
+                )
+                if _deep_rep.is_ready_for_use:
+                    st.session_state["confirmed_parquet_mode"] = MODE_USE
+                    st.session_state["confirmed_cache_report"] = _deep_rep
+                    st.session_state.pop("parquet_gate_notice", None)
+                    st.session_state.pop("parquet_needs_confirm_refresh", None)
+                    st.rerun()
+                else:
+                    st.session_state["parquet_needs_confirm_refresh"] = True
+                    st.session_state["parquet_gate_notice"] = (
+                        "Existing Parquet cache is incomplete, outdated, or corrupted: "
+                        + " | ".join(_deep_rep.issues[:5])
+                        + ". Click **Refresh Affected Parquet Files** to repair it, choose **Option 1** explicitly, or click **Cancel**."
+                    )
+                    st.rerun()
+    st.stop()
+
+active_parquet_mode: str = st.session_state["confirmed_parquet_mode"]
+active_cache_report = st.session_state.get("confirmed_cache_report")
+_src_to_pq_map: Dict[str, str] = active_cache_report.source_to_parquet if active_cache_report else {}
+
 # Dynamic source schema discovery (Rule #9)
-if not catalog_df.empty:
+if active_parquet_mode != MODE_NONE and active_cache_report and active_cache_report.active_parquet_files:
+    _s_fp = active_cache_report.active_parquet_files[0]
+    source_cols, schema_discovered = load_source_schema(_s_fp, float(os.path.getmtime(_s_fp)))
+elif not catalog_df.empty:
     sample_row = catalog_df.iloc[0]
     source_cols, schema_discovered = load_source_schema(
         str(sample_row["filepath"]),
@@ -769,8 +936,10 @@ def reset_all_filters_only(filter_fields: Sequence[str]) -> None:
 _info_l, _info_r = st.columns([3, 1])
 with _info_l:
     _map_label = f"`{active_mapping_path}`" if active_mapping_path else "Skipped (raw columns only)"
+    _mode_short = {MODE_NONE: "Original CSV/GZ", MODE_BUILD: "Parquet (Built/Refreshed)", MODE_USE: "Parquet (Existing)"}.get(active_parquet_mode, active_parquet_mode)
     st.caption(
         f"**Selected folder:** `{active_data_dir}` &nbsp;|&nbsp; "
+        f"**Mode:** {_mode_short} &nbsp;|&nbsp; "
         f"**Mapping:** {_map_label} &nbsp;|&nbsp; "
         f"**Files:** {format_in(len(catalog_df))}"
     )
@@ -803,9 +972,16 @@ with st.sidebar:
     st.markdown("### Data Sources")
     st.caption(f"Folder: `{active_data_dir}`")
     st.caption(f"Mapping: `{active_mapping_path or 'Skipped'}`")
-    if st.button("Change Data Sources", use_container_width=True):
+    st.caption(f"Data Mode: `{MODE_LABELS.get(active_parquet_mode, active_parquet_mode)}`")
+    if active_parquet_mode != MODE_NONE and active_cache_report:
+        st.caption(f"Parquet Cache: `{active_cache_report.parquet_dir}` ({format_in(active_cache_report.total_parquet_bytes / (1024**2), 1)} MB)")
+    if st.button("Change Data Sources / Mode", use_container_width=True):
         _clear_loaded_data_state()
-        for _k in ("confirmed_data_dir", "confirmed_mapping_path", "confirmed_skip_mapping", "confirmed_catalog_df"):
+        for _k in (
+            "confirmed_data_dir", "confirmed_mapping_path", "confirmed_skip_mapping",
+            "confirmed_catalog_df", "confirmed_parquet_mode", "confirmed_cache_report",
+            "parquet_gate_notice", "parquet_needs_confirm_refresh",
+        ):
             st.session_state.pop(_k, None)
         st.rerun()
     st.markdown("---")
@@ -847,18 +1023,38 @@ with st.sidebar:
         label_visibility="collapsed",
         help="Use Fast Preview for instant pivot layout experimentation before running full scope.",
     )
-    active_files = (
+    active_src_files = (
         target_files[: min(CONFIG.preview_file_count, len(target_files))]
         if exec_mode == preview_label
         else target_files
     )
+    if active_parquet_mode != MODE_NONE and _src_to_pq_map:
+        active_files = [_src_to_pq_map[f] for f in active_src_files if f in _src_to_pq_map]
+    else:
+        active_files = active_src_files
+
+    st.markdown("---")
+    st.markdown("### Query & KPI Options")
+    opt_case_ins = st.checkbox(
+        "Case-insensitive text filters",
+        value=bool(st.session_state.get("opt_case_ins", CONFIG.case_insensitive_filters)),
+        key="opt_case_ins",
+        help="Uses UPPER(TRIM(...)) on = / != / IN text filters (e.g. matches 'y' with 'Y').",
+    )
+    opt_derived_kpis = st.checkbox(
+        "Show derived billing KPIs",
+        value=bool(st.session_state.get("opt_derived_kpis", True)),
+        key="opt_derived_kpis",
+        help="Adds % Share, Collection Efficiency %, Avg Dues/Consumer, Avg Load KW when relevant metrics are present.",
+    )
+    ACTIVE_CONFIG = dc_replace(CONFIG, case_insensitive_filters=bool(opt_case_ins))
 
     files_sig = compute_files_signature(
         [
             (str(r.filepath), float(r.size_mb), float(r.mtime))
-            for r in filtered_catalog[filtered_catalog["filepath"].isin(active_files)].itertuples(index=False)
+            for r in filtered_catalog[filtered_catalog["filepath"].isin(active_src_files)].itertuples(index=False)
         ]
-    )
+    ) + f"|mode={active_parquet_mode}|ci={int(opt_case_ins)}"
 
     st.markdown("---")
     with st.expander(f"Column Taxonomy ({format_in(len(ALL_SELECTABLE_FIELDS))} Fields)", expanded=False):
@@ -896,6 +1092,7 @@ def _make_slice_link(
         requested_format=requested_format,
         filename_stem=stem,
         expected_count=expected_count,
+        case_insensitive=bool(st.session_state.get("opt_case_ins", CONFIG.case_insensitive_filters)),
     )
     cls = "tbl-link-gt" if is_gt else "tbl-link"
     return (
@@ -1127,7 +1324,7 @@ with st.container(border=True):
         "below in an **editable editor with suggestive corrections**, automatically populates the "
         "2x2 Excel PivotTable quadrants, and renders clickable consumer-wise `.csv` download hyperlinks."
     )
-    nl_ex_cols = st.columns([3.2, 1.2])
+    nl_ex_cols = st.columns([2.6, 1.0, 1.4])
     ex_labels = [e["label"] for e in EXAMPLE_NL_STRUCTURED]
     with nl_ex_cols[0]:
         chosen_example = st.selectbox(
@@ -1144,6 +1341,71 @@ with st.container(border=True):
                 if ex_match:
                     st.session_state["pending_nl_example"] = ex_match
                     st.rerun()
+    with nl_ex_cols[2]:
+        with st.popover("Column & Value Peek", use_container_width=True):
+            peek_col = st.selectbox("Inspect column:", options=ALL_SELECTABLE_FIELDS, key="nl_peek_col")
+            if st.button("Load Top Distinct Values", key="btn_nl_peek", use_container_width=True):
+                try:
+                    peek_vals = cached_distinct_values(
+                        files_sig=files_sig,
+                        file_tuple=tuple(active_files),
+                        mapping_path=active_mapping_path,
+                        target_field=peek_col,
+                        other_filters_json="[]",
+                        custom_predicate="",
+                        case_insensitive=bool(opt_case_ins),
+                    )
+                    st.session_state["nl_peek_result"] = (peek_col, peek_vals[:40])
+                except Exception as exc:
+                    st.error(f"Could not inspect `{peek_col}`: {exc}")
+            if "nl_peek_result" in st.session_state:
+                pk_name, pk_vals = st.session_state["nl_peek_result"]
+                st.caption(f"**`{pk_name}`** ({len(pk_vals)} sample authentic values):")
+                st.code(", ".join(pk_vals) if pk_vals else "(No values)", language="text")
+
+    # Saved Queries / Presets & History (point #6)
+    _sq_store = load_saved_queries(CONFIG.saved_queries_path)
+    _sq_names = sorted(_sq_store.get("presets", {}).keys())
+    sq_c1, sq_c2, sq_c3, sq_c4 = st.columns([2.0, 0.9, 1.3, 0.8])
+    with sq_c1:
+        _chosen_sq = st.selectbox(
+            "Saved query preset",
+            options=["-- Saved Queries --"] + _sq_names,
+            key="nl_saved_query_sel",
+            label_visibility="collapsed",
+        )
+    with sq_c2:
+        if st.button("Load Saved", key="btn_load_sq", use_container_width=True, disabled=(_chosen_sq == "-- Saved Queries --")):
+            _p = _sq_store["presets"].get(_chosen_sq, {})
+            st.session_state["pending_nl_example"] = {
+                "rows": _p.get("rows", ""),
+                "cols": _p.get("cols", ""),
+                "values": _p.get("values", ""),
+                "filters": _p.get("filters", ""),
+            }
+            if _p.get("sql"):
+                st.session_state["pending_nl_sql_editor"] = _p["sql"]
+            st.rerun()
+    with sq_c3:
+        _save_name = st.text_input("Save name", key="nl_save_name", placeholder="Preset name to save...", label_visibility="collapsed")
+    with sq_c4:
+        if st.button("Save", key="btn_save_sq", use_container_width=True):
+            if _save_name.strip():
+                save_query_preset(
+                    _save_name.strip(),
+                    {
+                        "rows": st.session_state.get("nl_rows_text", ""),
+                        "cols": st.session_state.get("nl_cols_text", ""),
+                        "values": st.session_state.get("nl_values_text", ""),
+                        "filters": st.session_state.get("nl_filters_text", ""),
+                        "sql": st.session_state.get("nl_sql_editor", ""),
+                    },
+                    CONFIG.saved_queries_path,
+                )
+                st.success(f"Saved preset '{_save_name.strip()}'.")
+                st.rerun()
+            else:
+                st.warning("Enter a preset name.")
 
     nl_g1, nl_g2 = st.columns(2)
     with nl_g1:
@@ -1221,7 +1483,7 @@ with st.container(border=True):
                     filters=nl_spec.filters,
                     custom_predicate=nl_spec.custom_predicate,
                     progress_callback=_on_nl_progress,
-                    config=CONFIG,
+                    config=ACTIVE_CONFIG,
                 )
                 nl_prog.empty()
 
@@ -1229,6 +1491,20 @@ with st.container(border=True):
                     sort_col = nl_vals[0]["alias"]
                     if sort_col in nl_df.columns:
                         nl_df = nl_df.sort_values(by=sort_col, ascending=False).head(nl_spec.limit)
+
+                append_query_history(
+                    {
+                        "source": active_data_dir,
+                        "mode": active_parquet_mode,
+                        "rows": nl_rows_text,
+                        "cols": nl_cols_text,
+                        "values": nl_values_text,
+                        "filters": nl_filters_text,
+                        "matched_rows": nl_total_rows,
+                        "elapsed_sec": round(nl_elapsed, 2),
+                    },
+                    CONFIG.saved_queries_path,
+                )
 
                 st.session_state["nl_result"] = {
                     "mode": "nl",
@@ -1315,7 +1591,7 @@ with st.container(border=True):
                             file_list=nonempty_files,
                             filters=parsed_spec.filters,
                             custom_predicate=parsed_spec.custom_predicate,
-                            config=CONFIG,
+                            config=ACTIVE_CONFIG,
                         )
                     st.session_state["nl_result"] = {
                         "mode": "edited_sql",
@@ -1631,6 +1907,7 @@ if selected_filter_fields:
                         target_field=f_field,
                         other_filters_json=json.dumps(other_filters, sort_keys=True),
                         custom_predicate=custom_pred,
+                        case_insensitive=bool(opt_case_ins),
                     )
                 selected_items = render_excel_autofilter_popover(f_field, avail_opts, f"af_{f_field}")
                 if avail_opts and len(selected_items) < len(avail_opts):
@@ -1689,7 +1966,7 @@ if run_pivot:
             filters=active_filters,
             custom_predicate=custom_pred,
             progress_callback=_on_batch_progress,
-            config=CONFIG,
+            config=ACTIVE_CONFIG,
         )
         progress_bar.empty()
         st.session_state["latest_pivot_df"] = raw_df
@@ -1746,7 +2023,9 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
     rm3.metric("Summary groups", format_in(len(raw_df)))
     rm4.metric("Files scanned", f"{format_in(len(snap_files))} / {format_in(len(catalog_df))}")
 
-    tab_table, tab_chart, tab_export = st.tabs(["Table", "Chart", "Drill-Down, Export & SQL"])
+    tab_table, tab_chart, tab_export, tab_audit, tab_mom = st.tabs(
+        ["Table", "Chart", "Drill-Down, Export & SQL", "Data Quality Audit", "MoM Comparison"]
+    )
 
     with tab_table:
         if snap_filters or snap_custom_pred:
@@ -1768,7 +2047,11 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
         if pivot_matrix.empty:
             st.info("No records match the active filters.")
         else:
-            st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its consumer-wise `.csv` list.")
+            est_mb = estimate_csv_download_mb(total_matching_rows, len(source_cols) + 6)
+            st.caption(
+                f"Click any blue value, row label, or **GRAND TOTAL** link below to download its consumer-wise `.csv` list "
+                f"(Grand Total est. ~{format_in(est_mb, 1)} MB uncompressed CSV across {format_in(total_matching_rows)} row(s))."
+            )
             render_linked_pivot_table(
                 pivot_matrix=pivot_matrix,
                 gt_info=gt_info,
@@ -1781,6 +2064,12 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
                 mapping_path=active_mapping_path,
                 export_format="csv",
             )
+            if opt_derived_kpis and not snap_col and not raw_df.empty:
+                kpi_df = apply_derived_kpis(raw_df.rename(columns={v["alias"]: v["label"] for v in snap_vals}), snap_vals)
+                extra_cols = [c for c in kpi_df.columns if c not in {s["label"] for s in snap_vals} and c not in snap_rows]
+                if extra_cols:
+                    with st.expander("Derived Utility Billing KPIs (% Share, Coll. Eff. %, Avg Dues / Load)", expanded=False):
+                        st.dataframe(kpi_df[list(snap_rows) + extra_cols], use_container_width=True, hide_index=True)
 
         # Quick 1:1 count parity notice for COUNT metrics
         count_specs = [v for v in snap_vals if is_count_metric(v["agg"]) and "DISTINCT" not in v["agg"].upper()]
@@ -1911,10 +2200,10 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
                 file_list=snap_files,
                 filters=drill_filters,
                 custom_predicate=snap_custom_pred,
-                config=CONFIG,
+                config=ACTIVE_CONFIG,
             )
-            total_cols = len(source_cols) + 5
-            resolved_fmt, fmt_notice = select_export_format(expected_cnt, total_cols, detail_fmt, config=CONFIG)
+            total_cols = len(source_cols) + 6
+            resolved_fmt, fmt_notice = select_export_format(expected_cnt, total_cols, detail_fmt, config=ACTIVE_CONFIG)
             if fmt_notice:
                 st.info(fmt_notice)
 
@@ -1922,7 +2211,7 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
                 file_list=snap_files,
                 filters=drill_filters,
                 custom_predicate=snap_custom_pred,
-                config=CONFIG,
+                config=ACTIVE_CONFIG,
             )
 
             out_dir = Path(CONFIG.output_dir)
@@ -1936,10 +2225,25 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
                 elif resolved_fmt == "csv.gz":
                     actual_cnt, elapsed = export_query_to_csv_native(con, detail_sql, detail_params, out_file, compress_gzip=True)
                 else:
-                    actual_cnt, elapsed = export_query_to_excel_streaming(con, detail_sql, detail_params, out_file, config=CONFIG)
+                    actual_cnt, elapsed = export_query_to_excel_streaming(con, detail_sql, detail_params, out_file, config=ACTIVE_CONFIG)
 
             parity_ok, parity_msg = verify_count_parity(expected_cnt, actual_cnt, label=out_file.name)
-            st.success(f"{parity_msg} | Saved to `{out_file}` | Elapsed: {elapsed:.2f} s")
+            _audit_meta = {
+                "source_dir": active_data_dir,
+                "mapping_path": active_mapping_path or "Skipped",
+                "parquet_mode": active_parquet_mode,
+                "slice": selected_group,
+                "filters": drill_filters,
+                "custom_predicate": snap_custom_pred,
+                "expected_rows": expected_cnt,
+                "actual_rows": actual_cnt,
+                "parity_status": "OK" if parity_ok else "MISMATCH",
+                "format": resolved_fmt,
+                "elapsed_sec": round(elapsed, 2),
+                "case_insensitive": bool(opt_case_ins),
+            }
+            write_export_audit_json(out_file, _audit_meta)
+            st.success(f"{parity_msg} | Saved to `{out_file}` (+ `.meta.json` audit) | Elapsed: {elapsed:.2f} s")
             if expected_cnt <= CONFIG.inline_detail_download_max_rows and out_file.exists():
                 mime_map = {
                     "csv": "text/csv",
@@ -1962,3 +2266,71 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
         st.markdown("---")
         st.markdown("##### 3. Executed Parameterized DuckDB SQL")
         st.code(inline_sql_params(sql, params), language="sql")
+
+    with tab_audit:
+        st.markdown("##### Data Quality & Completeness Audit (Authentic Source Data)")
+        st.caption("Checks empty 0-row files, duplicate `ACCT_ID`s, unmapped `DIV_CODE`s, blank/null %, and `LOAD` vs `LOAD_KW` conversion.")
+        if st.button("Run Data Quality Audit", key="btn_run_dq_audit", type="primary"):
+            with st.spinner(f"Auditing {format_in(len(active_files))} active file(s)..."):
+                st.session_state["dq_audit_result"] = run_data_quality_audit(
+                    con, active_files, has_mapping=bool(active_mapping_path), config=ACTIVE_CONFIG
+                )
+        if "dq_audit_result" in st.session_state:
+            aud = st.session_state["dq_audit_result"]
+            ak1, ak2, ak3, ak4 = st.columns(4)
+            ak1.metric("Total Rows", format_in(aud["total_rows"]))
+            ak2.metric("Empty Files Skipped", format_in(aud["skipped_empty"]))
+            ak3.metric("Duplicate ACCT_IDs", format_in(aud["duplicate_acct_count"]))
+            ak4.metric("Unmapped DIV_CODEs", format_in(aud["unmapped_div_count"]))
+            if not aud["column_null_df"].empty:
+                st.markdown("**Key Column Completeness**")
+                st.dataframe(aud["column_null_df"], use_container_width=True, hide_index=True)
+            if not aud["load_unit_df"].empty:
+                st.markdown("**LOAD vs LOAD_KW Conversion Breakdown**")
+                st.dataframe(aud["load_unit_df"], use_container_width=True, hide_index=True)
+            if not aud["unmapped_div_df"].empty:
+                st.markdown("**Top Unmapped Division Codes**")
+                st.dataframe(aud["unmapped_div_df"], use_container_width=True, hide_index=True)
+
+    with tab_mom:
+        st.markdown("##### Month-over-Month (MoM) Comparison (Rule #15 Interactive Folder Pick)")
+        st.caption("Select a previous-period folder explicitly to compare Consumers, Billed, Paid, and Outstanding side-by-side.")
+        mm1, mm2, mm3 = st.columns([2.5, 1.0, 1.2])
+        with mm1:
+            mom_prev_dir = st.text_input(
+                "Previous period folder path:",
+                value=st.session_state.get("mom_prev_dir", ""),
+                key="mom_prev_dir_input",
+                placeholder="Paste or browse previous period folder (e.g. D:\\Master Data\\102026)...",
+            ).strip()
+            st.session_state["mom_prev_dir"] = mom_prev_dir
+        with mm2:
+            if st.button("Browse Prev Folder", key="btn_browse_mom", use_container_width=True):
+                picked_prev = pick_folder_dialog("Select Previous Period Master Folder", initial_dir=mom_prev_dir or active_data_dir)
+                if picked_prev:
+                    st.session_state["mom_prev_dir"] = picked_prev
+                    st.rerun()
+        with mm3:
+            mom_group = st.selectbox("Group by:", options=[c for c in ("DISCOM", "ZONE_NAME", "CIRCLE_NAME", "SUPPLY_TYPE", "BILL_CYC_CD") if c in ALL_SELECTABLE_FIELDS], index=0, key="mom_group_sel")
+        if st.button("Run MoM Comparison", key="btn_run_mom", type="primary"):
+            ok_p, err_p, prev_cat = validate_source_folder(mom_prev_dir, CONFIG.file_glob_pattern)
+            if not ok_p:
+                st.error(err_p)
+            else:
+                prev_files = prev_cat["filepath"].tolist()
+                with st.spinner("Computing authentic Month-over-Month deltas in DuckDB..."):
+                    st.session_state["mom_result"] = run_mom_comparison(
+                        con, active_files, prev_files, group_field=mom_group, filters=snap_filters, custom_predicate=snap_custom_pred, config=ACTIVE_CONFIG
+                    )
+        if "mom_result" in st.session_state:
+            mdf = st.session_state["mom_result"]
+            if mdf.empty:
+                st.info("No matching records found for comparison.")
+            else:
+                st.dataframe(mdf, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Download MoM Comparison CSV",
+                    data=mdf.to_csv(index=False).encode("utf-8"),
+                    file_name=f"UPPCL_MoM_Comparison_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+                    mime="text/csv",
+                )

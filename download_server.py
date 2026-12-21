@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
+from dataclasses import replace as dc_replace
 from config import CONFIG
 from duckdb_pivot_engine import (
     build_detail_sql,
@@ -84,12 +85,14 @@ class _DownloadHandler(BaseHTTPRequestHandler):
         requested_fmt: str = payload["requested_format"]
         filename_stem: str = payload["filename_stem"]
         expected_override: Optional[int] = payload.get("expected_count")
+        case_ins: bool = bool(payload.get("case_insensitive", CONFIG.case_insensitive_filters))
+        eff_cfg = dc_replace(CONFIG, case_insensitive_filters=case_ins)
 
         con = get_duckdb_connection(db_path=":memory:")
         tmp_path: Optional[Path] = None
         try:
             if mapping_path:
-                register_division_mapping(con, mapping_path, config=CONFIG)
+                register_division_mapping(con, mapping_path, config=eff_cfg)
             else:
                 con.execute(
                     "CREATE OR REPLACE TABLE div_map "
@@ -101,7 +104,7 @@ class _DownloadHandler(BaseHTTPRequestHandler):
                 file_list=file_list,
                 filters=filters,
                 custom_predicate=custom_pred,
-                config=CONFIG,
+                config=eff_cfg,
             )
 
             req_norm = str(requested_fmt or "csv").lower().strip()
@@ -117,12 +120,12 @@ class _DownloadHandler(BaseHTTPRequestHandler):
                         file_list=file_list,
                         filters=filters,
                         custom_predicate=custom_pred,
-                        config=CONFIG,
+                        config=eff_cfg,
                     )
                 )
                 col_desc = con.execute(f"DESCRIBE {detail_sql} LIMIT 0", detail_params).fetchall()
                 col_count = len(col_desc)
-                resolved_fmt, _notice = select_export_format(expected_cnt, col_count, requested_fmt, config=CONFIG)
+                resolved_fmt, _notice = select_export_format(expected_cnt, col_count, requested_fmt, config=eff_cfg)
 
             with tempfile.NamedTemporaryFile(
                 prefix="uppcl_dl_",
@@ -181,20 +184,30 @@ class _DownloadHandler(BaseHTTPRequestHandler):
 
 
 def ensure_download_server() -> int:
-    """Starts the localhost-only ephemeral HTTP server once per Python process and returns its port."""
+    """Starts the configurable localhost/LAN ephemeral HTTP server once per process and returns its port."""
     global _SERVER, _SERVER_PORT
     with _SERVER_LOCK:
         if _SERVER is not None and _SERVER_PORT is not None:
             return _SERVER_PORT
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), _DownloadHandler)
+        bind_host = CONFIG.download_bind_host or "127.0.0.1"
+        srv = ThreadingHTTPServer((bind_host, 0), _DownloadHandler)
         srv.daemon_threads = True
         port = int(srv.server_address[1])
         t = threading.Thread(target=srv.serve_forever, daemon=True, name="uppcl-download-server")
         t.start()
         _SERVER = srv
         _SERVER_PORT = port
-        logger.info("On-demand hyperlink download server listening on http://127.0.0.1:%d", port)
+        logger.info("On-demand hyperlink download server listening on http://%s:%d", bind_host, port)
         return port
+
+
+def _public_base_url(port: int) -> str:
+    if CONFIG.download_base_url:
+        return CONFIG.download_base_url.rstrip("/")
+    host = CONFIG.download_bind_host or "127.0.0.1"
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    return f"http://{host}:{port}"
 
 
 def register_download_link(
@@ -205,8 +218,9 @@ def register_download_link(
     requested_format: str = "csv",
     filename_stem: str = "uppcl_detail_list",
     expected_count: Optional[int] = None,
+    case_insensitive: Optional[bool] = None,
 ) -> str:
-    """Registers an immutable filter slice and returns its clickable `http://127.0.0.1:<port>/download/<token>` URL."""
+    """Registers an immutable filter slice and returns its clickable download URL."""
     port = ensure_download_server()
     token = uuid.uuid4().hex
     payload = {
@@ -217,9 +231,10 @@ def register_download_link(
         "requested_format": str(requested_format or "csv"),
         "filename_stem": _safe_filename(filename_stem),
         "expected_count": int(expected_count) if expected_count is not None else None,
+        "case_insensitive": CONFIG.case_insensitive_filters if case_insensitive is None else bool(case_insensitive),
     }
     with _REGISTRY_LOCK:
         _TOKEN_REGISTRY[token] = payload
         while len(_TOKEN_REGISTRY) > _MAX_TOKENS:
             _TOKEN_REGISTRY.popitem(last=False)
-    return f"http://127.0.0.1:{port}/download/{token}"
+    return f"{_public_base_url(port)}/download/{token}"

@@ -709,20 +709,21 @@ def test_parse_structured_nl_inputs():
 
 
 def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
-    """Verify standalone script prompts for 4 NL inputs, prints summary at CMD, then downloads NL-requested CSV list."""
+    """Verify standalone conversational SQL Agent loop prints summary at CMD, then downloads NL-requested CSV list."""
     _con, data_dir, _files, tmp = sample_env
     script = PROJECT_ROOT / "master_analysis_standalone.py"
 
-    # Case 1: 4 NL inputs (Rows, Columns, Values, Filters) -> CMD summary -> download KESCO slice -> done
+    # Case 1: Chat prompt -> follow-up edit -> 'run' -> CMD summary -> download KESCO slice -> done
     out_slice = tmp / "standalone_nl_slice"
     proc_slice = subprocess.run(
         [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-cache", "--no-gui", "--output", str(out_slice)],
-        input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\nKESCO\n\n",
+        input="DISCOM wise count of consumers where OPR_FLG is Y\nadd total billed amount\nrun\nKESCO\n\n",
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc_slice.returncode == 0, f"STDOUT:\n{proc_slice.stdout}\nSTDERR:\n{proc_slice.stderr}"
+    assert "[DRAFT SQL]" in proc_slice.stdout
     assert "[SUMMARY TABLE]" in proc_slice.stdout
     assert "GRAND TOTAL" in proc_slice.stdout
     assert proc_slice.stdout.index("[SUMMARY TABLE]") < proc_slice.stdout.index("[LIST DOWNLOAD]")
@@ -738,11 +739,11 @@ def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
     wb.close()
     assert has_row_link is True
 
-    # Case 2: 4 NL inputs -> CMD summary -> "none" skips list export
+    # Case 2: Chat prompt -> 'run' -> CMD summary -> "none" skips list export
     out_no = tmp / "standalone_nl_no"
     proc_no = subprocess.run(
         [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-cache", "--no-gui", "--output", str(out_no)],
-        input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\nnone\n",
+        input="DISCOM wise count of consumers where OPR_FLG is Y\nrun\nnone\n",
         capture_output=True,
         text=True,
         check=False,
@@ -755,11 +756,11 @@ def test_standalone_interactive_nl_and_csv_list_yes_no(sample_env):
     assert list(out_no.glob("master_pivot_summary_*.xlsx"))
     assert not list(out_no.glob("master_detail_list_*.csv"))
 
-    # Case 3: 4 NL inputs -> CMD summary -> "each group" splits per-group CSVs
+    # Case 3: Chat prompt -> 'run' -> CMD summary -> "each group" splits per-group CSVs
     out_split = tmp / "standalone_nl_split"
     proc_split = subprocess.run(
         [sys.executable, str(script), "--input", str(data_dir), "--no-mapping", "--no-cache", "--no-gui", "--output", str(out_split)],
-        input="DISCOM\n\ncount of consumers\nOPR_FLG is Y\neach group\n\n",
+        input="DISCOM wise count of consumers where OPR_FLG is Y\nrun\neach group\n\n",
         capture_output=True,
         text=True,
         check=False,
@@ -928,3 +929,43 @@ def test_standalone_parquet_cli_audit_and_sql(sample_env):
     )
     assert p_cancel.returncode == 0
     assert "[CANCELLED]" in p_cancel.stdout
+
+
+def test_sql_agent_multi_turn_conversation_and_clarifications():
+    """Verify Antigravity-style multi-turn offline SQL Agent clarifies, refines, confirms, and resets."""
+    from sql_agent import AgentSessionState, run_agent_turn
+
+    avail = ["DISCOM", "SUPPLY_TYPE", "CON_STATUS", "ACCT_ID", "BILLED_AMOUNT", "TOTAL_OUTSTANDING", "LOAD", "LOAD_KW", "OPR_FLG", "BILL_CYC_CD"]
+    st = AgentSessionState()
+
+    # Turn 1: triggers LOAD vs LOAD_KW and lowercase 'y' clarifications
+    t1 = run_agent_turn(st, "DISCOM wise count of consumers where load >= 5 and opr_flg =y", avail, runtime_provider="offline")
+    assert "LOAD_KW" in t1.reply
+    assert "'Y'" in t1.reply
+    assert "SELECT" in t1.draft_sql
+
+    # Turn 2: accept pending suggestions
+    t2 = run_agent_turn(st, "yes", avail, runtime_provider="offline")
+    assert "LOAD_KW" in t2.draft_sql
+    assert "'Y'" in t2.draft_sql
+
+    # Turn 3: add metric & limit
+    t3 = run_agent_turn(st, "add total outstanding", avail, runtime_provider="offline")
+    assert "TOTAL_OUTSTANDING" in t3.draft_sql
+
+    t4 = run_agent_turn(st, "split by CON_STATUS", avail, runtime_provider="offline")
+    assert "CON_STATUS" in t4.draft_sql
+
+    t5 = run_agent_turn(st, "top 10", avail, runtime_provider="offline")
+    assert "LIMIT 10" in t5.draft_sql
+
+    # Turn 6: submit run
+    t6 = run_agent_turn(st, "run", avail, runtime_provider="offline")
+    assert t6.action == "run"
+    assert "LIMIT 10" in t6.draft_sql
+
+    # Turn 7: reset clears state
+    t7 = run_agent_turn(st, "reset", avail, runtime_provider="offline")
+    assert t7.action == "reset"
+    assert st.draft_sql == ""
+    assert st.spec is None

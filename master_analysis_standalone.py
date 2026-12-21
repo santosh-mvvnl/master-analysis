@@ -1653,25 +1653,149 @@ def main() -> int:
         print(f"[PRESET] Loaded '{args.preset.strip()}': Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
     elif not ask_prompt and not args.no_nl and not has_explicit_pivot:
         interactive_nl = True
-        print("\n[NATURAL LANGUAGE PIVOT INPUT] Enter your request in plain English for each section:")
-        try:
-            nl_rows_in = input("  1. Rows (e.g. DISCOM, SUPPLY_TYPE) [Enter = DISCOM, SUPPLY_TYPE]: ").strip()
-            nl_cols_in = input("  2. Columns (optional cross-tab, e.g. CON_STATUS) [Enter = none]: ").strip()
-            nl_vals_in = input("  3. Values (e.g. count of consumers, total billed amount) [Enter = count of consumers, total billed amount]: ").strip()
-            nl_flts_in = input("  4. Filters (e.g. load kw >= 5 and OPR_FLG is Y and billing cycle is MRI or HV) [Enter = none]: ").strip()
-        except EOFError:
-            nl_rows_in, nl_cols_in, nl_vals_in, nl_flts_in = "", "", "", ""
-        row_fields, col_field, val_specs, nl_filters, ask_limit = parse_structured_nl_cli(
-            nl_rows_in, nl_cols_in, nl_vals_in, nl_flts_in, avail_cols
+        print(
+            "\n[SQL ANALYTICS AGENT] Chat in plain English to build & refine your DuckDB SQL query.\n"
+            "  Examples: 'DISCOM wise count of consumers where load kw >= 5 and OPR_FLG is Y'\n"
+            "  Follow-ups: 'add total outstanding', 'filter only KESCO', 'group by division', 'top 15', 'use LOAD_KW'\n"
+            "  Commands: 'run' to execute Draft SQL | 'reset' to start over | 'cancel' to exit"
         )
+        cur_rows: List[str] = []
+        cur_col: Optional[str] = None
+        cur_vals: List[Dict[str, str]] = []
+        cur_flts: List[Dict[str, Any]] = []
+        cur_lim: Optional[int] = None
+        has_draft = False
+
+        def _draft_sql_preview() -> str:
+            dims = list(cur_rows) + ([cur_col] if cur_col else [])
+            s_parts = [quote_ident(d) for d in dims]
+            for sp in cur_vals:
+                fn, ag, al = sp["field"], sp["agg"].upper(), quote_ident(sp["alias"])
+                if "DISTINCT" in ag:
+                    s_parts.append(f"COUNT(DISTINCT NULLIF(TRIM(CAST({quote_ident(fn)} AS VARCHAR)), '')) AS {al}")
+                elif "COUNT" in ag:
+                    s_parts.append(f"COUNT(*) AS {al}")
+                elif "AVG" in ag or "MEAN" in ag:
+                    s_parts.append(f"AVG(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+                elif "MIN" in ag:
+                    s_parts.append(f"MIN(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+                elif "MAX" in ag:
+                    s_parts.append(f"MAX(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+                else:
+                    s_parts.append(f"SUM(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+            w_parts: List[str] = []
+            for f in cur_flts:
+                qf, fop, fval = quote_ident(f["field"]), str(f["op"]).upper(), f["value"]
+                if fop in {">=", "<=", ">", "<"}:
+                    w_parts.append(f"TRY_CAST({qf} AS DOUBLE) {fop} {float(fval):g}")
+                elif fop == "LIKE":
+                    w_parts.append(f"{qf} ILIKE {escape_sql_lit('%' + str(fval) + '%')}")
+                elif fop in {"IN", "NOT IN"}:
+                    items = ", ".join(escape_sql_lit(x) for x in (fval if isinstance(fval, list) else [fval]))
+                    w_parts.append(f"{qf} {fop} ({items})")
+                else:
+                    w_parts.append(f"{qf} {fop} {escape_sql_lit(fval)}")
+            w_sql = ("\nWHERE " + "\n  AND ".join(w_parts)) if w_parts else ""
+            g_sql = f"\nGROUP BY {', '.join(quote_ident(d) for d in dims)}" if dims else ""
+            l_sql = f"\nLIMIT {int(cur_lim)}" if cur_lim else ""
+            return f"SELECT\n    " + ",\n    ".join(s_parts) + f"\nFROM master_data{w_sql}{g_sql}\nORDER BY 1{l_sql}"
+
+        while True:
+            try:
+                user_turn = input("\nYou > ").strip()
+            except EOFError:
+                break
+            low_t = user_turn.lower()
+            if low_t in {"cancel", "exit", "quit", "q"}:
+                print("[CANCELLED] Exited SQL Analytics Agent.")
+                con.close()
+                return 0
+            if low_t in {"reset", "start over", "clear"}:
+                cur_rows, cur_col, cur_vals, cur_flts, cur_lim, has_draft = [], None, [], [], None, False
+                print("Agent > Started a fresh session. Tell me what summary you want.")
+                continue
+            if low_t in {"run", "execute", "go", "submit", "proceed"} or (not user_turn and has_draft):
+                if not has_draft:
+                    print("Agent > No draft SQL yet. Please describe your query first.")
+                    continue
+                print("Agent > Running final DuckDB SQL now...")
+                break
+            if not user_turn:
+                print("Agent > Please describe your query (or type 'cancel' to exit).")
+                continue
+
+            # Conversational follow-up refinements on existing draft
+            refined = False
+            if has_draft:
+                if "use load_kw" in low_t or "use load kw" in low_t:
+                    for f in cur_flts:
+                        if f["field"].upper() == "LOAD":
+                            f["field"] = "LOAD_KW"
+                            refined = True
+                    if refined:
+                        print("Agent > Switched LOAD filter to MRI-standard LOAD_KW.")
+                elif "uppercase" in low_t or "fix case" in low_t:
+                    for f in cur_flts:
+                        if f["field"].upper() in {"OPR_FLG", "INF_BILL", "HEALTHY_CONSUMER"} and isinstance(f.get("value"), str):
+                            f["value"] = f["value"].upper()
+                            refined = True
+                    if refined:
+                        print("Agent > Uppercased flag filter value(s).")
+                elif low_t.startswith("clear all filter"):
+                    cur_flts, refined = [], True
+                    print("Agent > Cleared all filters.")
+                elif re.match(r"^(?:top|limit)\s+(\d+)$", low_t):
+                    cur_lim = max(1, int(re.match(r"^(?:top|limit)\s+(\d+)$", low_t).group(1)))
+                    refined = True
+                    print(f"Agent > Set limit to Top {cur_lim} rows.")
+                elif re.match(r"^(?:add|include|also show)\s+", low_t):
+                    m_body = re.sub(r"^(?:add|include|also show)\s+", "", user_turn, flags=re.IGNORECASE)
+                    _rr, _cc, add_v, _ff, _ll = parse_nl_cli(f"DISCOM wise {m_body}", avail_cols)
+                    for av in add_v:
+                        if not any(v["field"] == av["field"] and v["agg"] == av["agg"] for v in cur_vals):
+                            av["alias"] = make_alias(av["label"], len(cur_vals))
+                            cur_vals.append(av)
+                            refined = True
+                    if refined:
+                        print("Agent > Added metric(s): " + ", ".join(v["label"] for v in cur_vals))
+                elif re.match(r"^(?:filter|only|where)\s+", low_t):
+                    f_body = re.sub(r"^(?:filter|only|where)\s+", "", user_turn, flags=re.IGNORECASE)
+                    _rr, _cc, _vv, add_f, _ll = parse_nl_cli(f"DISCOM wise count where {f_body}", avail_cols)
+                    if add_f:
+                        for nf in add_f:
+                            cur_flts = [f for f in cur_flts if not (f["field"].upper() == nf["field"].upper() and f["op"] == nf["op"])]
+                            cur_flts.append(nf)
+                        refined = True
+                        print("Agent > Updated filter(s).")
+                elif re.match(r"^(?:group by|instead by|rows)\s+", low_t):
+                    body_g = re.sub(r"^(?:group by|instead by|rows)\s+", "", user_turn, flags=re.IGNORECASE)
+                    gr_rows, _cc, _vv, _ff, _ll = parse_nl_cli(f"{body_g} wise count", avail_cols)
+                    if gr_rows:
+                        cur_rows, refined = gr_rows, True
+                        print(f"Agent > Updated row grouping to {', '.join(cur_rows)}.")
+
+            if not refined:
+                cur_rows, cur_col, cur_vals, cur_flts, cur_lim = parse_nl_cli(user_turn, avail_cols)
+                has_draft = True
+                print("Agent > Prepared a draft DuckDB SQL query.")
+
+            print("\n[DRAFT SQL]\n" + _draft_sql_preview())
+            if any(f["field"].upper() == "LOAD" for f in cur_flts) and "LOAD_KW" in avail_cols:
+                print("Agent > Tip: Say 'use LOAD_KW' to switch from raw LOAD to MRI-standard converted kW load.")
+            print("Agent > Reply with changes, or type 'run' to execute this SQL.")
+
+        if not has_draft:
+            cur_rows, cur_col, cur_vals, cur_flts, cur_lim = parse_structured_nl_cli("", "", "", "", avail_cols)
+        row_fields, col_field, val_specs, nl_filters, ask_limit = cur_rows, cur_col, cur_vals, cur_flts, cur_lim
         filters = list(filters) + nl_filters
-        ask_prompt = f"Rows={nl_rows_in or 'DISCOM, SUPPLY_TYPE'} | Columns={nl_cols_in or 'none'} | Values={nl_vals_in or 'count of consumers, total billed amount'} | Filters={nl_flts_in or 'none'}"
-        print(f"[NL] Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
+        ask_prompt = "conversational-agent"
+        print(f"[AGENT FINAL] Rows={row_fields} | Col={col_field} | Values={[v['label'] for v in val_specs]} | Filters={filters}")
         if args.save_preset.strip():
             SAVED_QUERIES_PATH.parent.mkdir(parents=True, exist_ok=True)
             st_data = json.loads(SAVED_QUERIES_PATH.read_text(encoding="utf-8")) if SAVED_QUERIES_PATH.is_file() else {"presets": {}, "history": []}
             st_data.setdefault("presets", {})[args.save_preset.strip()] = {
-                "rows": nl_rows_in, "cols": nl_cols_in, "values": nl_vals_in, "filters": nl_flts_in,
+                "rows": ", ".join(row_fields), "cols": col_field or "", "values": ", ".join(v["label"] for v in val_specs),
+                "filters": " and ".join(f"{f['field']} {f['op']} {f['value']}" for f in filters),
                 "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
             SAVED_QUERIES_PATH.write_text(json.dumps(st_data, indent=2), encoding="utf-8")

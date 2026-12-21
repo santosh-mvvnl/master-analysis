@@ -19,6 +19,7 @@ import html
 import io
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -53,12 +54,12 @@ from parquet_cache import (
     resolve_parquet_dir,
 )
 from nl_query_builder import (
-    EXAMPLE_NL_STRUCTURED,
+    EXAMPLE_NL_PROMPTS,
     format_editable_sql,
     parse_sql_to_pivot_spec,
-    parse_structured_nl_inputs,
     suggest_sql_corrections,
 )
+from sql_agent import AgentSessionState, run_agent_turn
 from duckdb_pivot_engine import (
     build_detail_sql,
     build_pivot_sql,
@@ -398,6 +399,7 @@ def _clear_loaded_data_state() -> None:
         "pending_pivot_sync",
         "dq_audit_result",
         "mom_result",
+        "sql_agent_state",
     ):
         st.session_state.pop(k, None)
 
@@ -1049,6 +1051,19 @@ with st.sidebar:
     )
     ACTIVE_CONFIG = dc_replace(CONFIG, case_insensitive_filters=bool(opt_case_ins))
 
+    st.markdown("---")
+    with st.expander("SQL Agent Brain (Optional LLM)", expanded=False):
+        ai_provider = st.selectbox(
+            "Provider:",
+            options=["auto", "offline", "gemini", "openai_compatible"],
+            index=0,
+            key="ai_provider_sel",
+            help="Offline works immediately with zero API key. Optional LLM sends schema column names only — never raw consumer data.",
+        )
+        ai_api_key = st.text_input("API Key (optional):", type="password", key="ai_api_key_in", placeholder="Uses GEMINI_API_KEY / NL_LLM_API_KEY env if blank")
+        ai_base_url = st.text_input("Base URL (OpenAI/Ollama):", value=CONFIG.nl_llm_base_url, key="ai_base_url_in")
+        ai_model = st.text_input("Model override:", value="", key="ai_model_in", placeholder="e.g. gemini-2.0-flash or gpt-4o-mini")
+
     files_sig = compute_files_signature(
         [
             (str(r.filepath), float(r.size_mb), float(r.mtime))
@@ -1272,723 +1287,303 @@ def render_linked_pivot_table(
     )
 
 
-# ----------------- 3A. NATURAL LANGUAGE -> EDITABLE SQL & HYPERLINKED SUMMARY -----------------
-def _queue_pivot_sync(spec_obj) -> None:
-    """Schedules 2x2 Excel PivotTable widget state updates before next widget render."""
-    st.session_state["pending_pivot_sync"] = {
-        "rows": list(spec_obj.row_fields),
-        "col": spec_obj.col_field,
-        "values": list(spec_obj.value_fields),
-        "filter_fields": list(dict.fromkeys(f["field"] for f in spec_obj.filters)),
-        "custom_pred": spec_obj.custom_predicate or "",
-    }
+# ----------------- 3. ANTIGRAVITY-STYLE CONVERSATIONAL SQL AGENT -----------------
+if "sql_agent_state" not in st.session_state:
+    st.session_state["sql_agent_state"] = AgentSessionState()
+agent_state: AgentSessionState = st.session_state["sql_agent_state"]
+
+if "pending_nl_sql_editor" in st.session_state:
+    st.session_state["nl_sql_editor"] = st.session_state.pop("pending_nl_sql_editor")
 
 
-def _apply_pending_pivot_sync() -> None:
-    """Applies queued SQL->Pivot updates BEFORE widgets are instantiated."""
-    payload = st.session_state.pop("pending_pivot_sync", None)
-    if not payload:
+def _execute_final_sql(final_sql_raw: str) -> None:
+    """Validates and executes the submitted SQL over the active Rule #15 source (CSV/GZ or Parquet)."""
+    diag_run = suggest_sql_corrections(final_sql_raw, ALL_SELECTABLE_FIELDS, config=ACTIVE_CONFIG)
+    if not diag_run["is_safe"]:
+        st.error("Please fix the SQL error(s) before running: " + " | ".join(diag_run["errors"]))
         return
-    rows = [r for r in payload["rows"] if r in ALL_SELECTABLE_FIELDS]
-    col_val = payload["col"] if (payload["col"] and payload["col"] in ALL_SELECTABLE_FIELDS and payload["col"] not in rows) else "None (Tabular Summary)"
-    flt_fields = [f for f in payload["filter_fields"] if f in ALL_SELECTABLE_FIELDS]
-    vals = [v for v in payload["values"] if v["field"] in ALL_SELECTABLE_FIELDS][:5]
 
-    st.session_state["pivot_filter_fields"] = flt_fields
-    st.session_state["pivot_row_fields"] = rows
-    st.session_state["pivot_col_field"] = col_val
-    st.session_state["pivot_num_metrics"] = max(1, len(vals))
-    for idx, v in enumerate(vals):
-        st.session_state[f"val_field_{idx}"] = v["field"]
-        st.session_state[f"val_agg_{idx}"] = v["agg"] if v["agg"] in AGGREGATION_FUNCTIONS else "SUM"
-    st.session_state["custom_predicate_input"] = payload.get("custom_pred", "")
+    clean_sql = diag_run["corrected_sql"] if (diag_run["corrected_sql"] and final_sql_raw.strip().endswith(";")) else final_sql_raw.strip()
+    parsed_spec = parse_sql_to_pivot_spec(clean_sql, ALL_SELECTABLE_FIELDS)
+    t0_run = time.perf_counter()
+    try:
+        with st.spinner(f"Executing final DuckDB SQL over {format_in(len(active_files))} file(s)..."):
+            nonempty_files, skipped_empty = filter_nonempty_files(active_files)
+            if not nonempty_files:
+                raise ValueError("No non-empty master data files remain in scope.")
 
-
-def _apply_pending_sql_text() -> None:
-    if "pending_nl_sql_editor" in st.session_state:
-        st.session_state["nl_sql_editor"] = st.session_state.pop("pending_nl_sql_editor")
-    if "pending_nl_example" in st.session_state:
-        ex_item = st.session_state.pop("pending_nl_example")
-        st.session_state["nl_rows_text"] = ex_item["rows"]
-        st.session_state["nl_cols_text"] = ex_item["cols"]
-        st.session_state["nl_values_text"] = ex_item["values"]
-        st.session_state["nl_filters_text"] = ex_item["filters"]
-
-
-_apply_pending_sql_text()
-
-with st.container(border=True):
-    st.markdown("#### Natural Language Query -> Editable DuckDB SQL")
-    st.caption(
-        "Enter **Rows**, **Columns**, **Values**, and **Filters** in plain English. DuckDB SQL is auto-generated "
-        "below in an **editable editor with suggestive corrections**, automatically populates the "
-        "2x2 Excel PivotTable quadrants, and renders clickable consumer-wise `.csv` download hyperlinks."
-    )
-    nl_ex_cols = st.columns([2.6, 1.0, 1.4])
-    ex_labels = [e["label"] for e in EXAMPLE_NL_STRUCTURED]
-    with nl_ex_cols[0]:
-        chosen_example = st.selectbox(
-            "Sample presets (optional):",
-            options=["-- Pick an example or type your own below --"] + ex_labels,
-            index=0,
-            key="nl_example_select",
-            label_visibility="collapsed",
-        )
-    with nl_ex_cols[1]:
-        if st.button("Load Example", key="btn_load_nl_ex", use_container_width=True):
-            if chosen_example != "-- Pick an example or type your own below --":
-                ex_match = next((e for e in EXAMPLE_NL_STRUCTURED if e["label"] == chosen_example), None)
-                if ex_match:
-                    st.session_state["pending_nl_example"] = ex_match
-                    st.rerun()
-    with nl_ex_cols[2]:
-        with st.popover("Column & Value Peek", use_container_width=True):
-            peek_col = st.selectbox("Inspect column:", options=ALL_SELECTABLE_FIELDS, key="nl_peek_col")
-            if st.button("Load Top Distinct Values", key="btn_nl_peek", use_container_width=True):
-                try:
-                    peek_vals = cached_distinct_values(
-                        files_sig=files_sig,
-                        file_tuple=tuple(active_files),
-                        mapping_path=active_mapping_path,
-                        target_field=peek_col,
-                        other_filters_json="[]",
-                        custom_predicate="",
-                        case_insensitive=bool(opt_case_ins),
-                    )
-                    st.session_state["nl_peek_result"] = (peek_col, peek_vals[:40])
-                except Exception as exc:
-                    st.error(f"Could not inspect `{peek_col}`: {exc}")
-            if "nl_peek_result" in st.session_state:
-                pk_name, pk_vals = st.session_state["nl_peek_result"]
-                st.caption(f"**`{pk_name}`** ({len(pk_vals)} sample authentic values):")
-                st.code(", ".join(pk_vals) if pk_vals else "(No values)", language="text")
-
-    # Saved Queries / Presets & History (point #6)
-    _sq_store = load_saved_queries(CONFIG.saved_queries_path)
-    _sq_names = sorted(_sq_store.get("presets", {}).keys())
-    sq_c1, sq_c2, sq_c3, sq_c4 = st.columns([2.0, 0.9, 1.3, 0.8])
-    with sq_c1:
-        _chosen_sq = st.selectbox(
-            "Saved query preset",
-            options=["-- Saved Queries --"] + _sq_names,
-            key="nl_saved_query_sel",
-            label_visibility="collapsed",
-        )
-    with sq_c2:
-        if st.button("Load Saved", key="btn_load_sq", use_container_width=True, disabled=(_chosen_sq == "-- Saved Queries --")):
-            _p = _sq_store["presets"].get(_chosen_sq, {})
-            st.session_state["pending_nl_example"] = {
-                "rows": _p.get("rows", ""),
-                "cols": _p.get("cols", ""),
-                "values": _p.get("values", ""),
-                "filters": _p.get("filters", ""),
-            }
-            if _p.get("sql"):
-                st.session_state["pending_nl_sql_editor"] = _p["sql"]
-            st.rerun()
-    with sq_c3:
-        _save_name = st.text_input("Save name", key="nl_save_name", placeholder="Preset name to save...", label_visibility="collapsed")
-    with sq_c4:
-        if st.button("Save", key="btn_save_sq", use_container_width=True):
-            if _save_name.strip():
-                save_query_preset(
-                    _save_name.strip(),
-                    {
-                        "rows": st.session_state.get("nl_rows_text", ""),
-                        "cols": st.session_state.get("nl_cols_text", ""),
-                        "values": st.session_state.get("nl_values_text", ""),
-                        "filters": st.session_state.get("nl_filters_text", ""),
-                        "sql": st.session_state.get("nl_sql_editor", ""),
-                    },
-                    CONFIG.saved_queries_path,
-                )
-                st.success(f"Saved preset '{_save_name.strip()}'.")
-                st.rerun()
-            else:
-                st.warning("Enter a preset name.")
-
-    nl_g1, nl_g2 = st.columns(2)
-    with nl_g1:
-        nl_rows_text = st.text_input(
-            "Rows (natural language):",
-            key="nl_rows_text",
-            placeholder="e.g. DISCOM, SUPPLY_TYPE  or  division",
-        ).strip()
-    with nl_g2:
-        nl_cols_text = st.text_input(
-            "Columns (optional cross-tab):",
-            key="nl_cols_text",
-            placeholder="e.g. CON_STATUS  or  LOAD_UNIT  (leave blank for none)",
-        ).strip()
-
-    nl_g3, nl_g4 = st.columns(2)
-    with nl_g3:
-        nl_values_text = st.text_input(
-            "Values (metrics):",
-            key="nl_values_text",
-            placeholder="e.g. count of consumers, total billed amount, total outstanding",
-        ).strip()
-    with nl_g4:
-        nl_filters_text = st.text_input(
-            "Filters (optional criteria):",
-            key="nl_filters_text",
-            placeholder="e.g. load kw >= 5 and OPR_FLG is Y and billing cycle is MRI or HV",
-        ).strip()
-
-    nl_act1, nl_act2, nl_act3 = st.columns([1.9, 1.1, 3.0])
-    with nl_act1:
-        run_nl = st.button("Generate SQL & Run Summary", key="btn_run_nl", type="primary", use_container_width=True)
-    with nl_act2:
-        nl_dl_fmt = st.selectbox(
-            "Link download format:",
-            options=["csv", "csv.gz", "xlsx", "auto"],
-            index=0,
-            key="nl_dl_fmt",
-            label_visibility="collapsed",
-            help="Format streamed when clicking any summary hyperlink (defaults to consumer-wise .csv list via DuckDB COPY).",
-        )
-    with nl_act3:
-        st.caption(
-            f"Parser: {'Optional LLM + offline fallback' if CONFIG.nl_llm_api_key else 'Offline deterministic (no API key needed)'}"
-        )
-
-    if run_nl:
-        if not any([nl_rows_text, nl_cols_text, nl_values_text, nl_filters_text]):
-            st.warning("Please fill at least Rows or Values (e.g. Rows: DISCOM, Values: count of consumers).")
-        else:
-            nl_spec = parse_structured_nl_inputs(
-                rows_text=nl_rows_text,
-                cols_text=nl_cols_text,
-                values_text=nl_values_text,
-                filters_text=nl_filters_text,
-                available_fields=ALL_SELECTABLE_FIELDS,
-                config=CONFIG,
+            ed_df = None
+            sql_params: List[Any] = []
+            batch_count = 1
+            # Prefer RAM-scaled batched execution when possible (fast & OOM-safe for CSV/Parquet)
+            can_use_batched = (
+                bool(parsed_spec.row_fields)
+                and bool(parsed_spec.value_fields)
+                and not parsed_spec.custom_predicate
+                and not parsed_spec.limit
+                and not re.search(r"\b(HAVING|UNION|JOIN|WITH)\b", clean_sql, re.IGNORECASE)
+                and active_parquet_mode == MODE_NONE
             )
-            nl_vals = normalize_value_specs(nl_spec.value_fields)
-            editable_sql = format_editable_sql(nl_spec, table_name="master_data")
-            st.session_state["pending_nl_sql_editor"] = editable_sql
-            _queue_pivot_sync(nl_spec)
-
-            nl_prog = st.progress(0.0, text="Generating SQL and running DuckDB query...")
-            try:
-                def _on_nl_progress(done: int, total: int) -> None:
-                    nl_prog.progress(min(1.0, done / max(1, total)), text=f"Processing batch {format_in(done)} / {format_in(total)}...")
-
-                nl_df, nl_total_rows, nl_elapsed, nl_sql, nl_params, nl_batches = execute_pivot_batched(
+            if can_use_batched:
+                ed_vals = normalize_value_specs(parsed_spec.value_fields)
+                ed_df, ed_total, ed_elapsed, _b_sql, sql_params, batch_count = execute_pivot_batched(
                     con=con,
-                    file_list=active_files,
-                    row_fields=nl_spec.row_fields,
-                    col_field=nl_spec.col_field,
-                    value_fields=nl_vals,
-                    filters=nl_spec.filters,
-                    custom_predicate=nl_spec.custom_predicate,
-                    progress_callback=_on_nl_progress,
+                    file_list=nonempty_files,
+                    row_fields=parsed_spec.row_fields,
+                    col_field=parsed_spec.col_field,
+                    value_fields=ed_vals,
+                    filters=parsed_spec.filters,
+                    custom_predicate="",
                     config=ACTIVE_CONFIG,
                 )
-                nl_prog.empty()
-
-                if nl_spec.limit and not nl_df.empty:
-                    sort_col = nl_vals[0]["alias"]
-                    if sort_col in nl_df.columns:
-                        nl_df = nl_df.sort_values(by=sort_col, ascending=False).head(nl_spec.limit)
-
-                append_query_history(
-                    {
-                        "source": active_data_dir,
-                        "mode": active_parquet_mode,
-                        "rows": nl_rows_text,
-                        "cols": nl_cols_text,
-                        "values": nl_values_text,
-                        "filters": nl_filters_text,
-                        "matched_rows": nl_total_rows,
-                        "elapsed_sec": round(nl_elapsed, 2),
-                    },
-                    CONFIG.saved_queries_path,
+            else:
+                for use_union in (False, True):
+                    try:
+                        register_master_data_view(
+                            con,
+                            nonempty_files,
+                            has_mapping=bool(active_mapping_path),
+                            union_by_name=use_union,
+                        )
+                        ed_df = con.execute(clean_sql).df()
+                        break
+                    except Exception as run_exc:
+                        if not use_union and _is_schema_mismatch_error(run_exc):
+                            continue
+                        raise
+                ed_elapsed = time.perf_counter() - t0_run
+                ed_vals = normalize_value_specs(parsed_spec.value_fields) if parsed_spec.value_fields else []
+                ed_total = count_matching_rows(
+                    con,
+                    file_list=nonempty_files,
+                    filters=parsed_spec.filters,
+                    custom_predicate=parsed_spec.custom_predicate,
+                    config=ACTIVE_CONFIG,
                 )
 
-                st.session_state["nl_result"] = {
-                    "mode": "nl",
-                    "spec": nl_spec,
-                    "values": nl_vals,
-                    "df": nl_df,
-                    "total_rows": nl_total_rows,
-                    "elapsed": nl_elapsed,
-                    "sql": editable_sql,
-                    "params": nl_params,
-                    "files": list(active_files),
-                    "mapping_path": active_mapping_path,
-                    "batches": nl_batches,
-                }
-                st.rerun()
-            except Exception as exc:
-                nl_prog.empty()
-                logger.exception("Natural language query failed")
-                st.error(f"Could not execute generated query: {exc}")
+            # Align SQL aliases with pivot value spec when running custom edited SELECT directly
+            if not can_use_batched and ed_df is not None and ed_vals and parsed_spec.row_fields:
+                raw_cols = list(ed_df.columns)
+                for idx_m, m_info in enumerate(ed_vals):
+                    if m_info["alias"] not in ed_df.columns and (len(parsed_spec.row_fields) + idx_m) < len(raw_cols):
+                        m_info["alias"] = raw_cols[len(parsed_spec.row_fields) + idx_m]
 
-    # Editable SQL Editor + Suggestive Corrections (NO nested expander!)
-    if st.session_state.get("nl_sql_editor") or "nl_result" in st.session_state:
-        st.markdown("##### Editable DuckDB SQL Query (`master_data` view)")
-        edited_sql = st.text_area(
-            "Editable SQL Query",
-            key="nl_sql_editor",
-            height=160,
-            label_visibility="collapsed",
-            placeholder='SELECT "DISCOM", COUNT(*) AS "Count_of_ACCT_ID"\nFROM master_data\nGROUP BY "DISCOM"',
+        append_query_history(
+            {
+                "source": active_data_dir,
+                "mode": active_parquet_mode,
+                "sql": clean_sql,
+                "matched_rows": ed_total,
+                "elapsed_sec": round(ed_elapsed, 2),
+            },
+            CONFIG.saved_queries_path,
         )
-        diag = suggest_sql_corrections(edited_sql, ALL_SELECTABLE_FIELDS, config=CONFIG)
 
+        # Populate standard results snapshot so Table/Chart/Export/Audit/MoM tabs all work seamlessly
+        if parsed_spec.row_fields and ed_vals:
+            st.session_state["latest_pivot_df"] = ed_df
+            st.session_state["latest_query_duration"] = ed_elapsed
+            st.session_state["latest_sql"] = clean_sql
+            st.session_state["latest_params"] = sql_params
+            st.session_state["latest_query_sig"] = f"agent|{hash(clean_sql)}|{files_sig}"
+            st.session_state["latest_snapshot"] = {
+                "files": list(nonempty_files),
+                "rows": list(parsed_spec.row_fields),
+                "col": parsed_spec.col_field,
+                "values": list(ed_vals),
+                "filters": list(parsed_spec.filters),
+                "custom_pred": parsed_spec.custom_predicate,
+                "total_matching_rows": ed_total,
+                "batch_count": batch_count,
+                "skipped_empty": skipped_empty,
+            }
+            st.session_state.pop("raw_sql_only_df", None)
+        else:
+            st.session_state["raw_sql_only_df"] = (ed_df, ed_elapsed, clean_sql)
+            st.session_state.pop("latest_pivot_df", None)
+
+        agent_state.messages.append(
+            {
+                "role": "assistant",
+                "content": f"Done! Executed SQL in **{ed_elapsed:.2f} s** across **{format_in(len(nonempty_files))}** file(s) — **{format_in(ed_total)}** matching consumer row(s), **{format_in(len(ed_df))}** result row(s). Scroll down to review the summary and click any blue value to download its consumer-wise `.csv` list.",
+            }
+        )
+        st.rerun()
+    except Exception as exc:
+        logger.exception("Final SQL execution failed")
+        err_msg = f"SQL execution error: {exc}"
+        st.error(err_msg)
+        agent_state.messages.append({"role": "assistant", "content": f"Execution failed: `{exc}`\n\nReply with how you want to adjust the query, or fix it in the Draft SQL editor below."})
+
+
+# Header action bar inside workspace
+ag_h1, ag_h2, ag_h3, ag_h4 = st.columns([2.6, 1.1, 1.1, 0.8])
+with ag_h1:
+    st.markdown("### SQL Analytics Agent")
+    _brain_lbl = (
+        f"Live LLM ({ai_provider})"
+        if (ai_provider in ("gemini", "openai_compatible") and (ai_api_key or CONFIG.gemini_api_key or CONFIG.nl_llm_api_key))
+        or (ai_provider == "auto" and (CONFIG.gemini_api_key or CONFIG.nl_llm_api_key))
+        else "Offline Schema-Aware Agent (No API key needed)"
+    )
+    st.caption(f"Brain: **{_brain_lbl}** — Chat to build & refine your query, then submit **Run Final SQL**.")
+with ag_h2:
+    with st.popover("Column & Value Peek", use_container_width=True):
+        peek_col = st.selectbox("Inspect column:", options=ALL_SELECTABLE_FIELDS, key="ag_peek_col")
+        if st.button("Load Top Values", key="btn_ag_peek", use_container_width=True):
+            try:
+                peek_vals = cached_distinct_values(
+                    files_sig=files_sig,
+                    file_tuple=tuple(active_files),
+                    mapping_path=active_mapping_path,
+                    target_field=peek_col,
+                    other_filters_json="[]",
+                    custom_predicate="",
+                    case_insensitive=bool(opt_case_ins),
+                )
+                st.session_state["ag_peek_result"] = (peek_col, peek_vals[:40])
+            except Exception as exc:
+                st.error(f"Could not inspect `{peek_col}`: {exc}")
+        if "ag_peek_result" in st.session_state:
+            pk_name, pk_vals = st.session_state["ag_peek_result"]
+            st.caption(f"**`{pk_name}`** ({len(pk_vals)} authentic sample values):")
+            st.code(", ".join(pk_vals) if pk_vals else "(No values)", language="text")
+with ag_h3:
+    _sq_store = load_saved_queries(CONFIG.saved_queries_path)
+    _sq_names = sorted(_sq_store.get("presets", {}).keys())
+    with st.popover("Saved Queries", use_container_width=True):
+        _chosen_sq = st.selectbox("Load preset:", options=["-- Select --"] + _sq_names, key="ag_sq_sel")
+        if st.button("Load Into Draft SQL", key="btn_ag_load_sq", disabled=(_chosen_sq == "-- Select --"), use_container_width=True):
+            _p = _sq_store["presets"].get(_chosen_sq, {})
+            if _p.get("sql"):
+                agent_state.draft_sql = _p["sql"]
+                agent_state.spec = parse_sql_to_pivot_spec(_p["sql"], ALL_SELECTABLE_FIELDS)
+                st.session_state["pending_nl_sql_editor"] = _p["sql"]
+                agent_state.messages.append({"role": "assistant", "content": f"Loaded saved preset **`{_chosen_sq}`** into Draft SQL. Say any changes or click **Run Final SQL**."})
+                st.rerun()
+        _save_name = st.text_input("Save current Draft SQL as:", key="ag_save_name", placeholder="e.g. MRI High Load DISCOM")
+        if st.button("Save Preset", key="btn_ag_save_sq", use_container_width=True, disabled=not bool(agent_state.draft_sql)):
+            if _save_name.strip():
+                save_query_preset(_save_name.strip(), {"sql": st.session_state.get("nl_sql_editor") or agent_state.draft_sql}, CONFIG.saved_queries_path)
+                st.success(f"Saved '{_save_name.strip()}'.")
+                st.rerun()
+        if _chosen_sq != "-- Select --" and st.button("Delete Selected", key="btn_ag_del_sq", use_container_width=True):
+            delete_query_preset(_chosen_sq, CONFIG.saved_queries_path)
+            st.rerun()
+with ag_h4:
+    if st.button("New Chat", key="btn_ag_new_chat", use_container_width=True):
+        st.session_state["sql_agent_state"] = AgentSessionState()
+        st.session_state.pop("nl_sql_editor", None)
+        st.session_state.pop("latest_pivot_df", None)
+        st.session_state.pop("raw_sql_only_df", None)
+        st.rerun()
+
+# Conversation thread
+with st.container(border=True):
+    if not agent_state.messages:
+        with st.chat_message("assistant"):
+            st.markdown(
+                "Hi! Tell me in plain English what billing report you need — I will help clarify any column names or filters, "
+                "draft the DuckDB SQL query for your review, and run it only when you submit **Run Final SQL**."
+            )
+            st.caption("Quick examples to click:")
+            ex_cols = st.columns(3)
+            for idx, ex_txt in enumerate(EXAMPLE_NL_PROMPTS[:3]):
+                short_lbl = ex_txt[:46] + ("..." if len(ex_txt) > 46 else "")
+                if ex_cols[idx].button(short_lbl, key=f"btn_ex_chip_{idx}", use_container_width=True):
+                    res = run_agent_turn(
+                        agent_state,
+                        ex_txt,
+                        ALL_SELECTABLE_FIELDS,
+                        config=ACTIVE_CONFIG,
+                        runtime_provider=ai_provider,
+                        runtime_api_key=ai_api_key,
+                        runtime_base_url=ai_base_url,
+                        runtime_model=ai_model,
+                    )
+                    if res.draft_sql:
+                        st.session_state["pending_nl_sql_editor"] = res.draft_sql
+                    st.rerun()
+    else:
+        for chat_m in agent_state.messages:
+            with st.chat_message(chat_m["role"]):
+                st.markdown(chat_m["content"])
+
+# Single Antigravity-style prompt input box
+chat_prompt = st.chat_input(
+    "Ask your SQL Agent (e.g. 'DISCOM wise count of consumers and total outstanding where load kw >= 5 and OPR_FLG is Y')..."
+)
+if chat_prompt:
+    turn_res = run_agent_turn(
+        agent_state,
+        chat_prompt,
+        ALL_SELECTABLE_FIELDS,
+        config=ACTIVE_CONFIG,
+        runtime_provider=ai_provider,
+        runtime_api_key=ai_api_key,
+        runtime_base_url=ai_base_url,
+        runtime_model=ai_model,
+    )
+    if turn_res.action == "reset":
+        st.session_state.pop("nl_sql_editor", None)
+        st.session_state.pop("latest_pivot_df", None)
+        st.session_state.pop("raw_sql_only_df", None)
+        st.rerun()
+    elif turn_res.action == "run" and turn_res.draft_sql:
+        st.session_state["pending_nl_sql_editor"] = turn_res.draft_sql
+        _execute_final_sql(turn_res.draft_sql)
+    else:
+        if turn_res.draft_sql:
+            st.session_state["pending_nl_sql_editor"] = turn_res.draft_sql
+        st.rerun()
+
+# Live Draft SQL Card (editable + suggestive corrections + final submission button)
+if agent_state.draft_sql or st.session_state.get("nl_sql_editor"):
+    with st.container(border=True):
+        st.markdown("##### Draft DuckDB SQL (`master_data` view) — Review, Edit & Submit")
+        edited_sql = st.text_area(
+            "Draft SQL",
+            key="nl_sql_editor",
+            height=165,
+            label_visibility="collapsed",
+        )
+        agent_state.draft_sql = edited_sql
+        diag = suggest_sql_corrections(edited_sql, ALL_SELECTABLE_FIELDS, config=ACTIVE_CONFIG)
         for err_msg in diag["errors"]:
             st.error(err_msg)
         if diag["suggestions"]:
             st.info("**Suggestive SQL Corrections:**\n" + "\n".join(f"- {s}" for s in diag["suggestions"]))
 
-        sql_b1, sql_b2, sql_b3 = st.columns([1.4, 1.8, 1.8])
-        with sql_b1:
-            run_edited_sql = st.button("Run Edited SQL", key="btn_run_edited_sql", type="primary", use_container_width=True)
-        with sql_b2:
+        sb1, sb2, sb3 = st.columns([1.8, 1.5, 2.7])
+        with sb1:
+            run_final_clicked = st.button("Run Final SQL", key="btn_run_final_sql", type="primary", use_container_width=True)
+        with sb2:
             can_fix = bool(diag["suggestions"] and diag["corrected_sql"] and diag["corrected_sql"] != edited_sql.strip())
             if st.button("Apply Suggested Fix", key="btn_apply_sql_fix", disabled=not can_fix, use_container_width=True):
+                agent_state.draft_sql = diag["corrected_sql"]
                 st.session_state["pending_nl_sql_editor"] = diag["corrected_sql"]
                 st.rerun()
-        with sql_b3:
-            if st.button("Sync SQL -> 2x2 Pivot", key="btn_sync_sql_pivot", use_container_width=True):
-                synced = parse_sql_to_pivot_spec(edited_sql, ALL_SELECTABLE_FIELDS)
-                _queue_pivot_sync(synced)
-                st.rerun()
-
-        if run_edited_sql:
-            if not diag["is_safe"]:
-                st.error("Please fix the SQL error(s) above before executing.")
-            else:
-                clean_sql = diag["corrected_sql"] if (diag["corrected_sql"] and edited_sql.strip().endswith(";")) else edited_sql.strip()
-                parsed_spec = parse_sql_to_pivot_spec(clean_sql, ALL_SELECTABLE_FIELDS)
-                _queue_pivot_sync(parsed_spec)
-                t0_ed = time.perf_counter()
-                try:
-                    with st.spinner(f"Executing edited SQL over {format_in(len(active_files))} file(s)..."):
-                        nonempty_files, skipped_empty = filter_nonempty_files(active_files)
-                        if not nonempty_files:
-                            raise ValueError("No non-empty master data files remain in scope.")
-                        ed_df = None
-                        for use_union in (False, True):
-                            try:
-                                register_master_data_view(
-                                    con,
-                                    nonempty_files,
-                                    has_mapping=bool(active_mapping_path),
-                                    union_by_name=use_union,
-                                )
-                                ed_df = con.execute(clean_sql).df()
-                                break
-                            except Exception as run_exc:
-                                if not use_union and _is_schema_mismatch_error(run_exc):
-                                    continue
-                                raise
-                        ed_elapsed = time.perf_counter() - t0_ed
-                        ed_vals = normalize_value_specs(parsed_spec.value_fields) if parsed_spec.value_fields else []
-                        ed_total = count_matching_rows(
-                            con,
-                            file_list=nonempty_files,
-                            filters=parsed_spec.filters,
-                            custom_predicate=parsed_spec.custom_predicate,
-                            config=ACTIVE_CONFIG,
-                        )
-                    st.session_state["nl_result"] = {
-                        "mode": "edited_sql",
-                        "spec": parsed_spec,
-                        "values": ed_vals,
-                        "df": ed_df,
-                        "total_rows": ed_total,
-                        "elapsed": ed_elapsed,
-                        "sql": clean_sql,
-                        "params": [],
-                        "files": list(nonempty_files),
-                        "skipped_empty": skipped_empty,
-                        "mapping_path": active_mapping_path,
-                        "batches": 1,
-                    }
-                    st.rerun()
-                except Exception as exc:
-                    logger.exception("Edited SQL execution failed")
-                    st.error(f"SQL execution error: {exc}")
-                    if diag["suggestions"]:
-                        st.warning("Try clicking **Apply Suggested Fix** above and re-running.")
-
-    if "nl_result" in st.session_state:
-        nlr = st.session_state["nl_result"]
-        nl_spec = nlr["spec"]
-        nl_vals = nlr["values"]
-        nl_df = nlr["df"]
-        nl_total_rows = nlr["total_rows"]
-        nl_elapsed = nlr["elapsed"]
-        nl_files = nlr["files"]
-        nl_map_path = nlr["mapping_path"]
-
-        if nl_spec.notes:
-            st.caption(f"**Parsed ({nl_spec.parser_used}):** " + " | ".join(str(n) for n in nl_spec.notes))
-        if nlr.get("skipped_empty", 0):
-            st.caption(f"Skipped {format_in(int(nlr['skipped_empty']))} empty 0-row file(s) from scan.")
-        for w in nl_spec.warnings:
-            st.warning(w)
-
-        nk1, nk2, nk3, nk4 = st.columns(4)
-        nk1.metric("Runtime", f"{nl_elapsed:.2f} s")
-        nk2.metric("Matching records", format_in(nl_total_rows))
-        nk3.metric("Result rows", format_in(len(nl_df)))
-        nk4.metric("Files scanned", f"{format_in(len(nl_files))} / {format_in(len(catalog_df))}")
-
-        if nlr.get("mode") == "edited_sql" and (not nl_spec.row_fields or not nl_vals):
-            st.dataframe(nl_df, use_container_width=True)
-        else:
-            nl_matrix, nl_gt, nl_meta = reshape_to_pivot_matrix(
-                nl_df,
-                row_fields=nl_spec.row_fields,
-                col_field=nl_spec.col_field,
-                value_fields=nl_vals,
-                show_grand_total=True,
+        with sb3:
+            st.caption(
+                f"Scope: **{format_in(len(active_files))}** file(s) | "
+                f"Mode: **{'Original CSV/GZ' if active_parquet_mode == MODE_NONE else 'Parquet Cache'}** | "
+                "Hyperlinks download consumer-wise `.csv` lists (1:1 parity)."
             )
-            if nl_matrix.empty:
-                st.info("No records match the specified criteria.")
-            else:
-                # Rename direct edited SQL columns cleanly if aliases differ
-                if nlr.get("mode") == "edited_sql":
-                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its consumer-wise `.csv` list.")
-                    raw_col_names = list(nl_df.columns)
-                    for idx_m, m_info in enumerate(nl_vals):
-                        if m_info["alias"] not in nl_df.columns and (len(nl_spec.row_fields) + idx_m) < len(raw_col_names):
-                            m_info["alias"] = raw_col_names[len(nl_spec.row_fields) + idx_m]
-                    nl_matrix, nl_gt, nl_meta = reshape_to_pivot_matrix(
-                        nl_df,
-                        row_fields=nl_spec.row_fields,
-                        col_field=nl_spec.col_field,
-                        value_fields=nl_vals,
-                        show_grand_total=True,
-                    )
-                else:
-                    st.caption("Click any blue value, row label, or **GRAND TOTAL** link below to download its consumer-wise `.csv` list.")
 
-                render_linked_pivot_table(
-                    pivot_matrix=nl_matrix,
-                    gt_info=nl_gt,
-                    value_meta=nl_meta,
-                    snap_rows=nl_spec.row_fields,
-                    snap_col=nl_spec.col_field,
-                    snap_files=nl_files,
-                    snap_filters=nl_spec.filters,
-                    snap_custom_pred=nl_spec.custom_predicate,
-                    mapping_path=nl_map_path,
-                    export_format=nl_dl_fmt,
-                )
+        if run_final_clicked:
+            _execute_final_sql(edited_sql)
 
-                nl_cnt_specs = [v for v in nl_vals if is_count_metric(v["agg"]) and "DISTINCT" not in v["agg"].upper()]
-                if nl_cnt_specs and nl_cnt_specs[0]["alias"] in nl_df.columns and not nl_spec.limit:
-                    nl_sum_cnt = int(round(float(nl_df[nl_cnt_specs[0]["alias"]].sum())))
-                    ok_p, msg_p = verify_count_parity(nl_total_rows, nl_sum_cnt, label="NL Summary vs Source")
-                    render_html(f'<span class="{"parity-badge-ok" if ok_p else "parity-badge-warn"}">{html.escape(msg_p)}</span>')
-
-                nl_exp1, nl_exp2 = st.columns(2)
-                with nl_exp1:
-                    nl_xdf = nl_matrix.copy()
-                    if not nl_spec.col_field:
-                        nl_xdf = nl_xdf.rename(columns={m["col"]: m["label"] for m in nl_meta})
-                        nl_gt_x = nl_gt.rename(columns={m["col"]: m["label"] for m in nl_meta}) if nl_gt is not None else None
-                        nl_meta_x = [{**m, "col": m["label"]} for m in nl_meta]
-                    else:
-                        nl_gt_x, nl_meta_x = nl_gt, nl_meta
-                    nl_buf = io.BytesIO()
-                    export_pivot_to_excel(
-                        pivot_df=nl_xdf,
-                        output_path=nl_buf,
-                        title=f"UPPCL {dynamic_period_label} — Query Summary",
-                        row_fields=nl_spec.row_fields,
-                        gt_df=nl_gt_x,
-                        value_meta=nl_meta_x,
-                        config=CONFIG,
-                    )
-                    st.download_button(
-                        "Download NL Summary Excel (.xlsx)",
-                        data=nl_buf.getvalue(),
-                        file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True,
-                    )
-                with nl_exp2:
-                    st.download_button(
-                        "Download NL Summary CSV (.csv)",
-                        data=nl_xdf.to_csv(index=False).encode("utf-8"),
-                        file_name=f"UPPCL_NL_Summary_{time.strftime('%Y%m%d_%H%M%S')}.csv",
-                        mime="text/csv",
-                        use_container_width=True,
-                    )
-
-
-# ----------------- 3. EXCEL 2x2 PIVOTTABLE FIELDS (AUTO-SYNCED FROM SQL) -----------------
-_apply_pending_pivot_sync()
-
-st.markdown("### PivotTable Fields")
-st.caption("Auto-populated whenever you generate or run a Natural Language / SQL query above, or customize freely below.")
-
-b_top1, b_top2, b_top3 = st.columns([2.6, 0.9, 0.9])
-with b_top1:
-    preset_choice = st.selectbox(
-        "Excel Preset Template",
-        options=["-- Custom Dynamic Pivot Table --"] + list(PIVOT_PRESETS.keys()),
-        index=0,
-        key="pivot_preset_select",
-        label_visibility="collapsed",
+# Non-grouped raw SQL preview if user ran a SELECT without GROUP BY
+if "raw_sql_only_df" in st.session_state:
+    _rdf, _relap, _rsql = st.session_state["raw_sql_only_df"]
+    st.markdown(f"#### SQL Query Results ({format_in(len(_rdf))} rows in {_relap:.2f} s)")
+    st.dataframe(_rdf, use_container_width=True)
+    st.download_button(
+        "Download Result CSV",
+        data=_rdf.to_csv(index=False).encode("utf-8"),
+        file_name=f"UPPCL_SQL_Result_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+        mime="text/csv",
     )
-with b_top2:
-    if st.button("Reset All Filters", use_container_width=True):
-        reset_all_filters_only(st.session_state.get("active_filter_fields", []))
-        st.rerun()
-with b_top3:
-    if st.button("Reset Layout", use_container_width=True):
-        st.session_state.clear()
-        st.rerun()
-
-# Initialize widget state once (or on preset change) so SQL sync cleanly overwrites defaults
-_last_preset = st.session_state.get("_last_pivot_preset")
-if preset_choice != "-- Custom Dynamic Pivot Table --" and preset_choice != _last_preset:
-    preset_data = PIVOT_PRESETS[preset_choice]
-    st.session_state["pivot_row_fields"] = [r for r in preset_data["rows"] if r in ALL_SELECTABLE_FIELDS]
-    _p_col = preset_data["column"]
-    st.session_state["pivot_col_field"] = _p_col if (_p_col and _p_col in ALL_SELECTABLE_FIELDS) else "None (Tabular Summary)"
-    _p_vals = [m for m in preset_data["values"] if m["field"] in ALL_SELECTABLE_FIELDS]
-    st.session_state["pivot_num_metrics"] = max(1, len(_p_vals))
-    for _i, _mv in enumerate(_p_vals):
-        st.session_state[f"val_field_{_i}"] = _mv["field"]
-        st.session_state[f"val_agg_{_i}"] = _mv["agg"]
-    st.session_state["_last_pivot_preset"] = preset_choice
-elif _last_preset is None:
-    st.session_state["_last_pivot_preset"] = preset_choice
-
-if preset_choice != "-- Custom Dynamic Pivot Table --":
-    st.caption(f"Template: {PIVOT_PRESETS[preset_choice]['description']}")
-
-st.session_state.setdefault(
-    "pivot_filter_fields",
-    [f for f in ["OPR_FLG", "CON_STATUS", "BILL_CYC_CD"] if f in ALL_SELECTABLE_FIELDS],
-)
-st.session_state.setdefault(
-    "pivot_row_fields",
-    [r for r in ["DISCOM", "SUPPLY_TYPE"] if r in ALL_SELECTABLE_FIELDS],
-)
-st.session_state.setdefault("pivot_col_field", "None (Tabular Summary)")
-st.session_state.setdefault("pivot_num_metrics", 2)
-st.session_state.setdefault("val_field_0", "ACCT_ID" if "ACCT_ID" in ALL_SELECTABLE_FIELDS else ALL_SELECTABLE_FIELDS[0])
-st.session_state.setdefault("val_agg_0", "COUNT (Records)")
-st.session_state.setdefault("val_field_1", "BILLED_AMOUNT" if "BILLED_AMOUNT" in ALL_SELECTABLE_FIELDS else ALL_SELECTABLE_FIELDS[0])
-st.session_state.setdefault("val_agg_1", "SUM")
-
-# Quadrant Row 1: FILTERS & COLUMNS
-quad_r1_c1, quad_r1_c2 = st.columns(2)
-
-with quad_r1_c1.container(border=True):
-    render_html('<div><span class="quadrant-badge">F</span><span style="font-weight:700;font-size:14px;">FILTERS</span> <span style="font-size:12px;color:#64748B;">(Report Filter Area)</span></div>')
-    st.caption("Auto-synced from SQL WHERE clauses; select fields for authentic DuckDB AutoFilters")
-    selected_filter_fields = st.multiselect(
-        "Report Filters",
-        options=ALL_SELECTABLE_FIELDS,
-        key="pivot_filter_fields",
-        placeholder="Choose fields to filter report...",
-        label_visibility="collapsed",
-    )
-    st.session_state["active_filter_fields"] = list(selected_filter_fields)
-
-# Row selection computed before Columns dropdown so active rows are excluded (bug fix)
-quad_r2_c1, quad_r2_c2 = st.columns(2)
-
-with quad_r2_c1.container(border=True):
-    render_html('<div><span class="quadrant-badge">R</span><span style="font-weight:700;font-size:14px;">ROWS</span> <span style="font-size:12px;color:#64748B;">(Row Labels Area)</span></div>')
-    st.caption("Hierarchical grouping order down the report")
-    selected_rows = st.multiselect(
-        "Row Hierarchy",
-        options=ALL_SELECTABLE_FIELDS,
-        key="pivot_row_fields",
-        placeholder="Choose 1 or more row fields...",
-        label_visibility="collapsed",
-    )
-
-with quad_r1_c2.container(border=True):
-    render_html('<div><span class="quadrant-badge amber">C</span><span style="font-weight:700;font-size:14px;">COLUMNS</span> <span style="font-size:12px;color:#64748B;">(Column Labels Area)</span></div>')
-    st.caption("Optional field across column headers (2D cross-tabulation)")
-    col_options = ["None (Tabular Summary)"] + [f for f in ALL_SELECTABLE_FIELDS if f not in selected_rows]
-    if st.session_state.get("pivot_col_field") not in col_options:
-        st.session_state["pivot_col_field"] = "None (Tabular Summary)"
-    selected_col_raw = st.selectbox(
-        "Column Field",
-        options=col_options,
-        key="pivot_col_field",
-        label_visibility="collapsed",
-    )
-    selected_col = None if selected_col_raw.startswith("None") else selected_col_raw
-
-with quad_r2_c2.container(border=True):
-    render_html('<div><span class="quadrant-badge amber">&Sigma;</span><span style="font-weight:700;font-size:14px;">VALUES</span> <span style="font-size:12px;color:#64748B;">(Calculation & Metrics Area)</span></div>')
-    st.caption("Metrics to summarize (Sum, Count, Distinct Count, Avg, Min, Max)")
-    num_metrics = int(
-        st.number_input("Values Count:", min_value=1, max_value=5, key="pivot_num_metrics", step=1)
-    )
-    raw_value_configs: List[Dict[str, str]] = []
-    for i in range(num_metrics):
-        if st.session_state.get(f"val_field_{i}") not in ALL_SELECTABLE_FIELDS:
-            st.session_state[f"val_field_{i}"] = "BILLED_AMOUNT" if "BILLED_AMOUNT" in ALL_SELECTABLE_FIELDS else ALL_SELECTABLE_FIELDS[0]
-        if st.session_state.get(f"val_agg_{i}") not in AGGREGATION_FUNCTIONS:
-            st.session_state[f"val_agg_{i}"] = "SUM"
-        v_col1, v_col2 = st.columns([1.2, 1])
-        with v_col1:
-            v_field = st.selectbox(
-                f"Field #{i + 1}",
-                options=ALL_SELECTABLE_FIELDS,
-                key=f"val_field_{i}",
-                label_visibility="collapsed",
-            )
-        with v_col2:
-            v_agg = st.selectbox(
-                f"Agg #{i + 1}",
-                options=AGGREGATION_FUNCTIONS,
-                key=f"val_agg_{i}",
-                label_visibility="collapsed",
-            )
-        raw_value_configs.append(
-            {"field": v_field, "agg": v_agg, "label": make_value_label(v_field, v_agg)}
-        )
-
-configured_values = normalize_value_specs(raw_value_configs)
-
-
-# ----------------- 4. AUTHENTIC CASCADING AUTOFILTERS (RULES #4, #7, #12) -----------------
-active_filters: List[Dict[str, Any]] = []
-custom_pred = ""
-
-with st.expander("Custom SQL Predicate Expression (Optional)", expanded=False):
-    custom_pred = st.text_input(
-        "Raw SQL WHERE predicate (read-only expressions only):",
-        key="custom_predicate_input",
-        placeholder='e.g. TRY_CAST("LOAD" AS DOUBLE) >= 5 AND "BILL_CYC_CD" IN (\'MRI\', \'HV\')',
-        help="Optional read-only DuckDB filter across any column.",
-    ).strip()
-    pred_ok, pred_err = validate_custom_predicate(custom_pred)
-    if not pred_ok:
-        st.error(pred_err)
-        st.stop()
-
-if selected_filter_fields:
-    st.markdown("#### Active Report Filters (Authentic Distinct Values via DuckDB)")
-    load_live_filters = st.toggle(
-        "Load live cascading distinct options from source files",
-        value=len(active_files) <= 15,
-        help=(
-            "Enabled automatically for small scopes (<=15 files). Toggle on to scan larger scopes "
-            "via cached DuckDB independent-exclusion queries."
-        ),
-    )
-
-    if load_live_filters:
-        # First pass: collect previously narrowed filter choices from session state
-        prior_filters: List[Dict[str, Any]] = []
-        for f_field in selected_filter_fields:
-            choice_state = st.session_state.get(f"af_choices_af_{f_field}")
-            if isinstance(choice_state, dict) and choice_state:
-                sel_vals = [opt for opt, is_on in choice_state.items() if is_on]
-                if len(sel_vals) < len(choice_state):
-                    prior_filters.append({"field": f_field, "op": "IN", "value": sel_vals})
-
-        f_cols = st.columns(min(len(selected_filter_fields), 4))
-        file_tuple = tuple(active_files)
-        for idx, f_field in enumerate(selected_filter_fields):
-            other_filters = [pf for pf in prior_filters if pf["field"] != f_field]
-            with f_cols[idx % 4]:
-                with st.spinner(f"Loading {f_field}..."):
-                    avail_opts = cached_distinct_values(
-                        files_sig=files_sig,
-                        file_tuple=file_tuple,
-                        mapping_path=active_mapping_path,
-                        target_field=f_field,
-                        other_filters_json=json.dumps(other_filters, sort_keys=True),
-                        custom_predicate=custom_pred,
-                        case_insensitive=bool(opt_case_ins),
-                    )
-                selected_items = render_excel_autofilter_popover(f_field, avail_opts, f"af_{f_field}")
-                if avail_opts and len(selected_items) < len(avail_opts):
-                    active_filters.append({"field": f_field, "op": "IN", "value": selected_items})
-    else:
-        st.caption(
-            f"Live distinct-value scan paused for {format_in(len(active_files))} files to keep UI instant. "
-            "Narrow Division(s) in the sidebar, switch to Fast Preview, or toggle live scanning above."
-        )
-
-
-# ----------------- 5. EXECUTION BAR (CACHED SIGNATURE — NO UNNECESSARY RERUNS) -----------------
-current_query_sig = json.dumps(
-    {
-        "files_sig": files_sig,
-        "rows": selected_rows,
-        "col": selected_col,
-        "values": configured_values,
-        "filters": active_filters,
-        "custom_pred": custom_pred,
-    },
-    sort_keys=True,
-)
-
-st.write("")
-run_col1, run_col2 = st.columns([2, 5])
-with run_col1:
-    run_pivot = st.button("Run Pivot Table", type="primary", use_container_width=True)
-with run_col2:
-    if (
-        "latest_query_sig" in st.session_state
-        and st.session_state["latest_query_sig"] != current_query_sig
-        and not run_pivot
-    ):
-        st.warning("Pivot configuration or filters changed. Click **Run Pivot Table** to refresh results.")
-    else:
-        st.caption("Executes parameterized multi-threaded DuckDB SQL directly on compressed master registers.")
-
-if run_pivot:
-    if not selected_rows:
-        st.error("Please select at least one Row field in the ROWS quadrant.")
-        st.stop()
-
-    progress_bar = st.progress(0.0, text=f"Preparing memory-safe DuckDB execution across {format_in(len(active_files))} file(s)...")
-    try:
-        def _on_batch_progress(done: int, total: int) -> None:
-            frac = min(1.0, done / max(1, total))
-            progress_bar.progress(frac, text=f"Processing batch {format_in(done)} / {format_in(total)}...")
-
-        raw_df, total_matching_rows, query_duration, sql, params, batch_count = execute_pivot_batched(
-            con=con,
-            file_list=active_files,
-            row_fields=selected_rows,
-            col_field=selected_col,
-            value_fields=configured_values,
-            filters=active_filters,
-            custom_predicate=custom_pred,
-            progress_callback=_on_batch_progress,
-            config=ACTIVE_CONFIG,
-        )
-        progress_bar.empty()
-        st.session_state["latest_pivot_df"] = raw_df
-        st.session_state["latest_query_duration"] = query_duration
-        st.session_state["latest_sql"] = sql
-        st.session_state["latest_params"] = params
-        st.session_state["latest_query_sig"] = current_query_sig
-        st.session_state["latest_snapshot"] = {
-            "files": list(active_files),
-            "rows": list(selected_rows),
-            "col": selected_col,
-            "values": list(configured_values),
-            "filters": list(active_filters),
-            "custom_pred": custom_pred,
-            "total_matching_rows": total_matching_rows,
-            "batch_count": batch_count,
-        }
-    except Exception as exc:
-        progress_bar.empty()
-        logger.exception("DuckDB pivot query failed")
-        st.error(f"Error executing DuckDB query: {exc}")
-        st.stop()
 
 
 # ----------------- 6. RESULTS AREA (TABLE | CHART | DRILL-DOWN & EXPORT) -----------------

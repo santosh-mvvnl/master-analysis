@@ -387,7 +387,12 @@ class AppConfig:
     max_chart_groups: int = field(
         default_factory=lambda: _env_int("MAX_CHART_GROUPS", 20)
     )
-    # Optional opt-in LLM settings for Natural Language -> SQL (zero raw data sent; schema only)
+    # Optional opt-in LLM settings for Conversational SQL Agent (zero raw data sent; schema only)
+    nl_llm_provider: str = field(
+        default_factory=lambda: _env_str("NL_LLM_PROVIDER", "auto")
+    )  # auto | gemini | openai_compatible | offline
+    gemini_api_key: str = field(default_factory=lambda: _env_str("GEMINI_API_KEY", ""))
+    gemini_model: str = field(default_factory=lambda: _env_str("GEMINI_MODEL", "gemini-2.0-flash"))
     nl_llm_api_key: str = field(default_factory=lambda: _env_str("NL_LLM_API_KEY", ""))
     nl_llm_base_url: str = field(
         default_factory=lambda: _env_str("NL_LLM_BASE_URL", "https://api.openai.com/v1")

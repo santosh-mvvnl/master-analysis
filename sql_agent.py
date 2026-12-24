@@ -1,19 +1,23 @@
 r"""
 Conversational Multi-Turn SQL Agent (Antigravity-style Chat -> Draft DuckDB SQL).
 
-Works out-of-the-box offline using a schema-aware conversational slot-filling and
-refinement engine. Optionally upgrades to a live LLM when `GEMINI_API_KEY` or
-`NL_LLM_API_KEY` (OpenAI-compatible / local Ollama) is configured — sending ONLY
-schema column names and conversation text, NEVER raw consumer records (Rule #4).
+Supports 3 selectable LLM brains (default: **Google Gemini / `GEMINI_API_KEY`**):
+  1. `gemini`:            Google Gemini (`GEMINI_API_KEY` — closest to Antigravity)
+  2. `ollama`:            Local Ollama (`http://localhost:11434/v1` — 100% free & offline)
+  3. `openai_compatible`: OpenAI / Groq / OpenRouter (`NL_LLM_API_KEY` + `NL_LLM_BASE_URL`)
 
-Never executes SQL automatically without explicit user submission (`action="run"`
-or clicking "Run Final SQL").
+Gracefully falls back to a schema-aware offline conversational agent when no API key
+or Ollama server is reachable — and clearly reports which brain answered.
+
+Privacy & Rule #4 guarantees:
+  - Sends ONLY schema column names, dataset period label, and small non-PII format samples.
+  - Explicitly blocks PII columns (`NAME`, `FATHER_NAME`, `ADDRESS`, `MOBILE_NO`, `ACCT_ID`, etc.).
+  - Never executes SQL automatically without explicit user submission (`Run Final SQL` / `run`).
 """
 
 from __future__ import annotations
 
 import copy
-import difflib
 import json
 import logging
 import re
@@ -22,9 +26,11 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import duckdb
+
 from config import CONFIG, AppConfig
-from duckdb_pivot_engine import validate_custom_predicate
-from master_schema import DISCOMS, NUMERIC_COLUMNS, make_value_label
+from duckdb_pivot_engine import escape_sql_literal, filter_nonempty_files, quote_ident, validate_custom_predicate
+from master_schema import NUMERIC_COLUMNS, make_value_label
 from nl_query_builder import (
     NLQuerySpec,
     _build_lookup,
@@ -39,15 +45,35 @@ from nl_query_builder import (
 
 logger = logging.getLogger(__name__)
 
-_DISCOM_CANON = {d.upper(): d for d in DISCOMS}
-_DISCOM_CANON["PUVNL"] = "PuVVNL"
+# UI dropdown order (Gemini default)
+BRAIN_OPTIONS: List[Tuple[str, str]] = [
+    ("gemini", "Google Gemini (GEMINI_API_KEY — Default)"),
+    ("ollama", "Local Ollama (Free & Offline)"),
+    ("openai_compatible", "OpenAI / Groq / OpenRouter (NL_LLM_API_KEY)"),
+]
+BRAIN_LABEL_MAP: Dict[str, str] = dict(BRAIN_OPTIONS)
+
+# PII columns strictly excluded from any LLM sample context
+_PII_BLOCKLIST = {
+    "NAME", "FATHER_NAME", "ADDRESS", "MOBILE_NO", "LANDLINE_NO",
+    "ACCT_ID", "KNO", "SCNO", "SERIAL_NBR", "METER_BADGE_NO", "LAT", "LON",
+    "MTR_NO_RECORDED", "EMAIL", "PAN", "AADHAAR",
+}
 
 _FLAG_UPPER_COLS = {"OPR_FLG", "INF_BILL", "HEALTHY_CONSUMER", "SAUBHAGYA_FLAG", "PTW_SCHEME_REGD"}
+_MONTH_ABBR_MAP = {
+    "january": "JAN", "february": "FEB", "march": "MAR", "april": "APR",
+    "may": "MAY", "june": "JUN", "july": "JUL", "august": "AUG",
+    "september": "SEP", "october": "OCT", "november": "NOV", "december": "DEC",
+    "jan": "JAN", "feb": "FEB", "mar": "MAR", "apr": "APR", "jun": "JUN",
+    "jul": "JUL", "aug": "AUG", "sep": "SEP", "sept": "SEP", "oct": "OCT",
+    "nov": "NOV", "dec": "DEC",
+}
 
 
 @dataclass
 class AgentTurnResult:
-    """Result returned by `SQLChatAgent.respond()` for one user chat message."""
+    """Result returned by `run_agent_turn()` for one user chat message."""
 
     reply: str
     draft_sql: str
@@ -68,6 +94,71 @@ class AgentSessionState:
     last_provider: str = "offline-agent"
 
 
+def derive_period_pattern(period_label: str) -> str:
+    """Converts `'November 2026'` -> `'NOV-2026'`, `'October 2026'` -> `'OCT-2026'`, else `''`."""
+    raw = str(period_label or "").strip().lower()
+    m = re.search(r"\b([a-z]+)\s+(\d{4})\b", raw)
+    if m and m.group(1) in _MONTH_ABBR_MAP:
+        return f"{_MONTH_ABBR_MAP[m.group(1)]}-{m.group(2)}"
+    m2 = re.search(r"\b(0[1-9]|1[0-2])(\d{4})\b", raw)
+    if m2:
+        abbrs = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+        return f"{abbrs[int(m2.group(1)) - 1]}-{m2.group(2)}"
+    return ""
+
+
+def sample_column_formats(
+    con: duckdb.DuckDBPyConnection,
+    file_list: Sequence[str],
+    user_text: str,
+    available_fields: Sequence[str],
+    config: AppConfig = CONFIG,
+    max_cols: int = 5,
+    max_vals: int = 10,
+) -> Dict[str, List[str]]:
+    """
+    PII-safe DuckDB pre-flight sampler: samples up to `max_vals` authentic distinct
+    values from the first non-empty file for non-PII columns mentioned in `user_text`.
+    Gives the LLM the exact real format (e.g. `LAST_BILL_DATE -> '05-NOV-2026'`).
+    """
+    if not file_list or not user_text:
+        return {}
+    nonempty, _ = filter_nonempty_files(file_list[:5])
+    if not nonempty:
+        return {}
+
+    lookup = _build_lookup(available_fields, config.nl_column_synonyms)
+    mentioned = _find_all_fields_in_order(user_text, lookup)
+    # Also ensure common billing-flag columns are inspected when user mentions them indirectly
+    low = user_text.lower()
+    if "bill" in low and "LAST_BILL_DATE" in available_fields and "LAST_BILL_DATE" not in mentioned:
+        mentioned.append("LAST_BILL_DATE")
+    if "opr" in low and "OPR_FLG" in available_fields and "OPR_FLG" not in mentioned:
+        mentioned.append("OPR_FLG")
+    if "cycle" in low and "BILL_CYC_CD" in available_fields and "BILL_CYC_CD" not in mentioned:
+        mentioned.append("BILL_CYC_CD")
+
+    safe_cols = [c for c in mentioned if c.upper() not in _PII_BLOCKLIST and c.upper() not in {"DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME", "LOAD_KW", "ARREAR_BUCKET"}][:max_cols]
+    if not safe_cols:
+        return {}
+
+    fp = nonempty[0].replace("\\", "/")
+    read_fn = f"read_parquet([{escape_sql_literal(fp)}])" if fp.lower().endswith(".parquet") else f"read_csv_auto([{escape_sql_literal(fp)}], all_varchar=true, quote='\"', escape='\"')"
+    samples: Dict[str, List[str]] = {}
+    for col in safe_cols:
+        try:
+            q_col = quote_ident(col)
+            rows = con.execute(
+                f"SELECT DISTINCT CAST({q_col} AS VARCHAR) FROM {read_fn} WHERE NULLIF(TRIM(CAST({q_col} AS VARCHAR)), '') IS NOT NULL LIMIT {int(max_vals)}"
+            ).fetchall()
+            vals = [str(r[0]).strip() for r in rows if r and r[0] is not None]
+            if vals:
+                samples[col] = vals
+        except Exception:
+            continue
+    return samples
+
+
 def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
     raw = str(text or "").strip()
     m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL | re.IGNORECASE)
@@ -84,36 +175,49 @@ def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _llm_system_prompt(available_fields: Sequence[str]) -> str:
+def _llm_system_prompt(
+    available_fields: Sequence[str],
+    period_label: str = "",
+    column_samples: Optional[Dict[str, List[str]]] = None,
+) -> str:
     cols_str = ", ".join(available_fields)
+    period_pat = derive_period_pattern(period_label)
+    sample_block = ""
+    if column_samples:
+        lines = [f"  - {c}: {vals}" for c, vals in column_samples.items()]
+        sample_block = "\nAuthentic sample formats/values from the selected dataset (non-PII):\n" + "\n".join(lines) + "\n"
+    period_block = f"\nActive dataset period: {period_label}" + (f" (date token: '{period_pat}')" if period_pat else "") + "\n"
     return (
-        "You are an expert DuckDB SQL Analytics Agent helping a UPPCL utility billing user "
-        "build a single read-only SQL query against the view `master_data`.\n"
+        "You are an expert DuckDB SQL Analytics Agent embedded in a UPPCL utility billing dashboard. "
+        "Work just like an expert analyst: inspect formats carefully, ask concise clarifying questions when ambiguous, "
+        "and produce exact, clean read-only DuckDB SQL against the view `master_data`.\n"
         f"Available columns in `master_data`: {cols_str}\n"
+        f"{period_block}{sample_block}"
         "Rules:\n"
-        "1. NEVER invent column names or data. Use only columns listed above.\n"
+        "1. NEVER invent column names or synthetic data. Use only columns listed above.\n"
         "2. All CSV columns in `master_data` are VARCHAR — wrap numeric aggregations/comparisons in TRY_CAST(\"COL\" AS DOUBLE).\n"
-        "3. `LOAD_KW` is the pre-derived MRI-standard converted kW load; `LOAD` is raw load with `LOAD_UNIT`.\n"
-        "4. Flag columns like `OPR_FLG`, `INF_BILL` usually hold uppercase `'Y'` or `'N'`.\n"
-        "5. Ask concise clarifying questions whenever a request is ambiguous, has typos, or omits grouping/metrics.\n"
-        "6. Output strictly a single JSON object with keys: "
-        '{"reply": "<concise conversational reply>", "sql": "<valid read-only DuckDB SELECT SQL or empty string>", "ready_to_run": true|false}.\n'
-        "7. Never include semicolons at the end of `sql`, and never emit DDL/DML statements."
+        "3. Trim & uppercase text code/flag comparisons safely: e.g. UPPER(TRIM(\"OPR_FLG\")) = 'Y', UPPER(TRIM(\"BILL_CYC_CD\")) IN ('MRI', 'HV').\n"
+        "4. `LOAD_KW` is the pre-derived MRI-standard converted kW load; `LOAD` is raw load with `LOAD_UNIT`.\n"
+        "5. For billing-flag requests based on `LAST_BILL_DATE` (format DD-MON-YYYY like '05-NOV-2026'), check the active dataset month token "
+        f"(e.g. `LIKE '%{period_pat or 'NOV-2026'}'`) and use `SUM(CASE WHEN ... THEN 1 ELSE 0 END)` for conditional counts.\n"
+        "6. Output strictly ONE JSON object with keys: "
+        '{"reply": "<concise conversational reply & any clarifying questions>", "sql": "<valid read-only DuckDB SELECT SQL or empty string>", "ready_to_run": true|false}.\n'
+        "7. Never include a trailing semicolon in `sql`, and never emit DDL/DML statements."
     )
 
 
 def _call_gemini(
     messages: Sequence[Dict[str, str]],
-    available_fields: Sequence[str],
+    system_text: str,
     api_key: str,
     model: str,
 ) -> Optional[Dict[str, Any]]:
     contents = []
-    for m in messages[-12:]:
+    for m in messages[-14:]:
         role = "user" if m.get("role") == "user" else "model"
         contents.append({"role": role, "parts": [{"text": str(m.get("content", ""))}]})
     payload = {
-        "system_instruction": {"parts": [{"text": _llm_system_prompt(available_fields)}]},
+        "system_instruction": {"parts": [{"text": system_text}]},
         "contents": contents,
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
@@ -124,7 +228,7 @@ def _call_gemini(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
     text = "".join(str(p.get("text", "")) for p in parts)
@@ -133,13 +237,13 @@ def _call_gemini(
 
 def _call_openai_compat(
     messages: Sequence[Dict[str, str]],
-    available_fields: Sequence[str],
+    system_text: str,
     api_key: str,
     base_url: str,
     model: str,
 ) -> Optional[Dict[str, Any]]:
-    msgs = [{"role": "system", "content": _llm_system_prompt(available_fields)}]
-    for m in messages[-12:]:
+    msgs = [{"role": "system", "content": system_text}]
+    for m in messages[-14:]:
         role = "user" if m.get("role") == "user" else "assistant"
         msgs.append({"role": role, "content": str(m.get("content", ""))})
     payload = {"model": model, "messages": msgs, "temperature": 0.1}
@@ -148,52 +252,115 @@ def _call_openai_compat(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
     return _extract_json_block(text)
+
+
+def resolve_brain_status(
+    config: AppConfig = CONFIG,
+    runtime_provider: str = "",
+    runtime_api_key: str = "",
+    runtime_base_url: str = "",
+    runtime_model: str = "",
+) -> Tuple[str, bool, str]:
+    """Returns `(provider_id, is_live_ready, display_badge_label)`."""
+    prov = (runtime_provider or config.nl_llm_provider or "gemini").lower().strip()
+    if prov == "gemini":
+        key = runtime_api_key.strip() or config.gemini_api_key
+        mdl = runtime_model.strip() or config.gemini_model
+        return ("gemini", bool(key), f"Live Gemini ({mdl})" if key else "Gemini key missing — Offline Fallback")
+    if prov == "ollama":
+        mdl = runtime_model.strip() or config.ollama_model
+        return ("ollama", True, f"Local Ollama ({mdl})")
+    if prov == "openai_compatible":
+        key = runtime_api_key.strip() or config.nl_llm_api_key
+        mdl = runtime_model.strip() or config.nl_llm_model
+        return ("openai_compatible", bool(key), f"OpenAI-Compat ({mdl})" if key else "API key missing — Offline Fallback")
+    return ("offline", False, "Offline Schema-Aware Agent")
+
+
+def test_llm_connection(
+    provider: str,
+    api_key: str = "",
+    base_url: str = "",
+    model: str = "",
+    config: AppConfig = CONFIG,
+) -> Tuple[bool, str]:
+    """Quick connectivity ping for the sidebar 'Test Connection' button."""
+    prov = (provider or config.nl_llm_provider or "gemini").lower().strip()
+    ping_msgs = [{"role": "user", "content": 'Respond with JSON: {"reply":"ok","sql":"","ready_to_run":false}'}]
+    sys_txt = 'Return strictly JSON: {"reply":"ok","sql":"","ready_to_run":false}.'
+    try:
+        if prov == "gemini":
+            key = api_key.strip() or config.gemini_api_key
+            if not key:
+                return False, "Enter a GEMINI_API_KEY first (or set the GEMINI_API_KEY environment variable)."
+            mdl = model.strip() or config.gemini_model
+            res = _call_gemini(ping_msgs, sys_txt, key, mdl)
+            return (True, f"Connected to Google Gemini (`{mdl}`).") if res else (False, "Gemini responded with unexpected format.")
+        if prov == "ollama":
+            url = base_url.strip() or config.ollama_base_url
+            mdl = model.strip() or config.ollama_model
+            res = _call_openai_compat(ping_msgs, sys_txt, "", url, mdl)
+            return (True, f"Connected to Local Ollama (`{mdl}` at `{url}`).") if res else (False, "Ollama responded with unexpected format.")
+        if prov == "openai_compatible":
+            key = api_key.strip() or config.nl_llm_api_key
+            url = base_url.strip() or config.nl_llm_base_url
+            mdl = model.strip() or config.nl_llm_model
+            if not key and "localhost" not in url and "127.0.0.1" not in url:
+                return False, "Enter an NL_LLM_API_KEY first."
+            res = _call_openai_compat(ping_msgs, sys_txt, key, url, mdl)
+            return (True, f"Connected to `{mdl}` at `{url}`.") if res else (False, "Endpoint responded with unexpected format.")
+        return False, f"Unknown provider: {prov}"
+    except Exception as exc:
+        return False, f"Connection failed: {exc}"
 
 
 def _try_llm_turn(
     state: AgentSessionState,
     available_fields: Sequence[str],
     config: AppConfig,
+    period_label: str = "",
+    column_samples: Optional[Dict[str, List[str]]] = None,
     runtime_provider: str = "",
     runtime_api_key: str = "",
     runtime_base_url: str = "",
     runtime_model: str = "",
-) -> Optional[AgentTurnResult]:
-    prov = (runtime_provider or config.nl_llm_provider or "auto").lower().strip()
-    if prov == "offline":
-        return None
-
-    gem_key = runtime_api_key if prov == "gemini" and runtime_api_key else config.gemini_api_key
-    oai_key = runtime_api_key if prov == "openai_compatible" and runtime_api_key else config.nl_llm_api_key
-    oai_url = runtime_base_url or config.nl_llm_base_url
-    oai_model = runtime_model or config.nl_llm_model
-    gem_model = runtime_model if prov == "gemini" and runtime_model else config.gemini_model
-
-    chosen = ""
-    if prov == "gemini" and gem_key:
-        chosen = "gemini"
-    elif prov == "openai_compatible" and (oai_key or "localhost" in oai_url or "127.0.0.1" in oai_url):
-        chosen = "openai_compatible"
-    elif prov == "auto":
-        if gem_key:
-            chosen = "gemini"
-        elif oai_key:
-            chosen = "openai_compatible"
-    if not chosen:
-        return None
+) -> Tuple[Optional[AgentTurnResult], str]:
+    prov = (runtime_provider or config.nl_llm_provider or "gemini").lower().strip()
+    sys_txt = _llm_system_prompt(available_fields, period_label=period_label, column_samples=column_samples)
 
     try:
-        parsed_obj = (
-            _call_gemini(state.messages, available_fields, gem_key, gem_model)
-            if chosen == "gemini"
-            else _call_openai_compat(state.messages, available_fields, oai_key, oai_url, oai_model)
-        )
+        parsed_obj = None
+        used = ""
+        if prov == "gemini":
+            key = runtime_api_key.strip() or config.gemini_api_key
+            if not key:
+                return None, "No `GEMINI_API_KEY` set (open sidebar **SQL Agent Brain** to paste your key)."
+            mdl = runtime_model.strip() or config.gemini_model
+            parsed_obj = _call_gemini(state.messages, sys_txt, key, mdl)
+            used = f"llm:gemini:{mdl}"
+        elif prov == "ollama":
+            url = runtime_base_url.strip() or config.ollama_base_url
+            mdl = runtime_model.strip() or config.ollama_model
+            parsed_obj = _call_openai_compat(state.messages, sys_txt, "", url, mdl)
+            used = f"llm:ollama:{mdl}"
+        elif prov == "openai_compatible":
+            key = runtime_api_key.strip() or config.nl_llm_api_key
+            url = runtime_base_url.strip() or config.nl_llm_base_url
+            if not key and "localhost" not in url and "127.0.0.1" not in url:
+                return None, "No `NL_LLM_API_KEY` set (open sidebar **SQL Agent Brain** to paste your key)."
+            mdl = runtime_model.strip() or config.nl_llm_model
+            parsed_obj = _call_openai_compat(state.messages, sys_txt, key, url, mdl)
+            used = f"llm:openai_compatible:{mdl}"
+        else:
+            return None, ""
+
         if not parsed_obj:
-            return None
+            return None, "LLM did not return valid JSON; fell back to offline agent."
+
         reply = str(parsed_obj.get("reply") or "").strip()
         sql_cand = str(parsed_obj.get("sql") or "").strip().rstrip(";").strip()
         if sql_cand:
@@ -205,19 +372,121 @@ def _try_llm_turn(
             sql_cand = state.draft_sql
 
         spec = parse_sql_to_pivot_spec(sql_cand, available_fields) if sql_cand else (state.spec or NLQuerySpec(raw_prompt=""))
-        spec.parser_used = f"llm:{chosen}"
+        spec.parser_used = used
         if not reply:
-            reply = "I updated the draft SQL query below. Review it and click **Run Final SQL** when ready."
-        return AgentTurnResult(
-            reply=reply,
-            draft_sql=sql_cand,
-            spec=spec,
-            action="chat",
-            provider_used=f"llm:{chosen}",
+            reply = "I updated the Draft DuckDB SQL below. Review it and click **Run Final SQL** when ready."
+        return (
+            AgentTurnResult(reply=reply, draft_sql=sql_cand, spec=spec, action="chat", provider_used=used),
+            "",
         )
     except (urllib.error.URLError, TimeoutError, Exception) as exc:
-        logger.warning("LLM agent call failed (%s); falling back to offline conversational agent.", exc)
+        logger.warning("LLM agent call failed (%s); falling back to offline agent.", exc)
+        return None, f"LLM call failed (`{exc}`); used offline fallback."
+
+
+def _build_offline_billed_flag_sql(
+    msg: str,
+    available_fields: Sequence[str],
+    period_label: str,
+    config: AppConfig,
+) -> Optional[AgentTurnResult]:
+    """
+    Offline smart template for prompts asking for a derived `BILLED_Flag` (or similar flag)
+    based on `LAST_BILL_DATE` with DISCOM/group counts of total & billed consumers.
+    """
+    low = msg.lower()
+    if "last bill date" not in low and "last_bill_date" not in low:
         return None
+    if not any(k in low for k in ("billed_flag", "billed flag", "billed consumer", "unbilled")):
+        return None
+    if "LAST_BILL_DATE" not in {f.upper() for f in available_fields}:
+        return None
+
+    m_flag = re.search(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)", msg, re.IGNORECASE)
+    flag_name = m_flag.group(1) if m_flag else "BILLED_Flag"
+
+    period_pat = derive_period_pattern(period_label) or "NOV-2026"
+    # Extract grouping field(s) strictly from the clause right before "-wise"
+    m_grp = re.search(
+        r"\b(?:generate|show|give|get|display|create)\s+([A-Za-z0-9_]+(?:\s*(?:,|and)\s*[A-Za-z0-9_]+)?)[-\s]+wise\b",
+        msg,
+        re.IGNORECASE,
+    )
+    if not m_grp:
+        m_grp = re.search(r"([A-Za-z0-9_]+(?:\s*(?:,|and)\s*[A-Za-z0-9_]+)?)[-\s]+wise\b", msg, re.IGNORECASE)
+    lookup = _build_lookup(available_fields, config.nl_column_synonyms)
+    rows = _find_all_fields_in_order(m_grp.group(1), lookup) if m_grp else []
+    if not rows:
+        rows = ["DISCOM"] if "DISCOM" in available_fields else [available_fields[0]]
+
+    # Parse criteria clauses after period OR `where`
+    parsed_base = parse_nl_deterministic(msg, available_fields, config=config)
+    where_lines: List[str] = []
+    norm_filters: List[Dict[str, Any]] = []
+    for f in parsed_base.filters:
+        col_u = f["field"].upper()
+        if col_u == "LAST_BILL_DATE":
+            continue
+        fop = str(f["op"]).upper()
+        qf = quote_ident(f["field"])
+        fval = f["value"]
+        if col_u in {"OPR_FLG", "INF_BILL", "BILL_CYC_CD", "HEALTHY_CONSUMER"}:
+            fval = [str(v).upper() for v in fval] if isinstance(fval, list) else str(fval).upper()
+        norm_filters.append({"field": f["field"], "op": fop, "value": fval})
+        if fop in {"IN", "NOT IN"}:
+            vals = fval if isinstance(fval, list) else [fval]
+            lits = ", ".join(escape_sql_literal(v) for v in vals)
+            where_lines.append(f"UPPER(TRIM({qf})) {fop} ({lits})")
+        elif fop in {"=", "!="}:
+            where_lines.append(f"UPPER(TRIM({qf})) {fop} {escape_sql_literal(fval)}")
+        elif fop in {">=", "<=", ">", "<"}:
+            where_lines.append(f"TRY_CAST({qf} AS DOUBLE) {fop} {float(fval):g}")
+        elif fop == "LIKE":
+            where_lines.append(f"{qf} ILIKE {escape_sql_literal('%' + str(fval) + '%')}")
+
+    grp_sel = ",\n    ".join(quote_ident(r) for r in rows)
+    grp_by = ", ".join(quote_ident(r) for r in rows)
+    where_sql = ("\nWHERE " + "\n  AND ".join(where_lines)) if where_lines else ""
+    cond_billed = f"UPPER(TRIM(COALESCE(\"LAST_BILL_DATE\", ''))) LIKE '%{period_pat}'"
+
+    if "flag" in low and re.search(r"\bcolumn\s+(?:inserted\s+)?as\b", low) and "billed consumer" not in low:
+        sql = (
+            f"SELECT\n"
+            f"    {grp_sel},\n"
+            f"    CASE WHEN {cond_billed} THEN 'BILLED' ELSE 'UNBILLED' END AS {quote_ident(flag_name)},\n"
+            f'    COUNT(*) AS "Total_Consumers"\n'
+            f"FROM master_data{where_sql}\n"
+            f"GROUP BY {grp_by}, {quote_ident(flag_name)}\n"
+            f"ORDER BY 1, 2"
+        )
+    else:
+        sql = (
+            f"SELECT\n"
+            f"    {grp_sel},\n"
+            f'    COUNT(*) AS "Total_Consumers",\n'
+            f"    SUM(CASE WHEN {cond_billed} THEN 1 ELSE 0 END) AS \"Billed_Consumers\",\n"
+            f"    SUM(CASE WHEN NOT ({cond_billed}) THEN 1 ELSE 0 END) AS \"Unbilled_Consumers\"\n"
+            f"FROM master_data{where_sql}\n"
+            f"GROUP BY {grp_by}\n"
+            f"ORDER BY 1"
+        )
+
+    spec = parse_sql_to_pivot_spec(sql, available_fields)
+    spec.row_fields = rows
+    spec.filters = norm_filters
+    spec.parser_used = "offline-agent-smart"
+    clarifs = [
+        f"I assumed **BILLED** means `LAST_BILL_DATE` in **`{period_pat}`** (matching your dataset period). Confirm or tell me if you want a different month or simply non-blank `LAST_BILL_DATE`."
+    ]
+    reply = (
+        f"I built a DuckDB SQL summary with **`{flag_name}`** logic based on `LAST_BILL_DATE` (`{period_pat}`):\n\n"
+        f"- **Grouping:** {', '.join(f'`{r}`' for r in rows)}\n"
+        f"- **Metrics:** `Total_Consumers`, `Billed_Consumers`, `Unbilled_Consumers`\n"
+        f"- **Filters:** " + ("; ".join(f"`{f['field']} {f['op']} {f['value']}`" for f in spec.filters) if spec.filters else "None") + "\n\n"
+        f"**Quick check:**\n- {clarifs[0]}\n\n"
+        "Review the **Draft DuckDB SQL** below and click **Run Final SQL** when ready."
+    )
+    return AgentTurnResult(reply=reply, draft_sql=sql, spec=spec, provider_used="offline-agent-smart", clarifications=clarifs)
 
 
 def _analyze_clarifications(
@@ -226,32 +495,24 @@ def _analyze_clarifications(
     available_fields: Sequence[str],
     pending_out: List[Dict[str, Any]],
 ) -> List[str]:
-    """Finds genuine ambiguities or common pitfalls and returns clear conversational questions."""
     questions: List[str] = []
     pending_out.clear()
-
-    # 1. Raw LOAD vs derived LOAD_KW check
     if "LOAD_KW" in available_fields and re.search(r"\bload\b", raw_user_text, re.IGNORECASE) and not re.search(r"\bload[_\s]?kw\b", raw_user_text, re.IGNORECASE):
         if any(f["field"].upper() == "LOAD" for f in spec.filters):
             questions.append(
-                "You mentioned **`load`** — I used raw **`LOAD`**, or would you prefer MRI-standard converted **`LOAD_KW`** (kW/kVA/BHP → kW)? Say **`use LOAD_KW`** to switch."
+                "You mentioned **`load`** — I used raw **`LOAD`**, or would you prefer MRI-standard converted **`LOAD_KW`**? Say **`use LOAD_KW`** to switch."
             )
             pending_out.append({"type": "switch_load_kw"})
-
-    # 2. Lowercase flag values (OPR_FLG = 'y' -> 'Y')
     for f in spec.filters:
         fu = f["field"].upper()
         if fu in _FLAG_UPPER_COLS and isinstance(f.get("value"), str) and f["value"].islower() and f["value"] in {"y", "n"}:
             up_val = f["value"].upper()
             questions.append(
-                f"Portal values for **`{fu}`** are typically uppercase **`'{up_val}'`**. Say **`uppercase flags`** (or enable Case-insensitive filters) to ensure matches."
+                f"Portal values for **`{fu}`** are typically uppercase **`'{up_val}'`**. Say **`uppercase flags`** to update."
             )
             pending_out.append({"type": "upper_flag", "field": fu, "value": up_val})
-
-    # 3. Warnings surfaced by parser (fuzzy auto-matches / skipped phrases)
     for w in spec.warnings:
         questions.append(w)
-
     return questions
 
 
@@ -259,10 +520,7 @@ def _format_summary_bullets(spec: NLQuerySpec) -> str:
     rows = ", ".join(f"`{r}`" for r in spec.row_fields) or "`(none)`"
     cols = f"`{spec.col_field}`" if spec.col_field else "None"
     vals = ", ".join(f"`{v['label']}`" for v in spec.value_fields) or "`(none)`"
-    if spec.filters:
-        flts = "; ".join(f"`{f['field']} {f['op']} {f['value']}`" for f in spec.filters)
-    else:
-        flts = "None"
+    flts = "; ".join(f"`{f['field']} {f['op']} {f['value']}`" for f in spec.filters) if spec.filters else "None"
     lim = f" | **Limit:** Top {spec.limit}" if spec.limit else ""
     return f"**Rows:** {rows} | **Columns:** {cols} | **Values:** {vals} | **Filters:** {flts}{lim}"
 
@@ -274,17 +532,12 @@ def _apply_offline_refinement(
     available_fields: Sequence[str],
     config: AppConfig,
 ) -> Tuple[bool, str, List[str]]:
-    """
-    Applies a conversational follow-up edit to the existing `spec`.
-    Returns `(handled, message_prefix, extra_questions)`.
-    """
     low = user_text.strip().lower()
     lookup = _build_lookup(available_fields, config.nl_column_synonyms)
     notes: List[str] = []
     warnings: List[str] = []
     changed = False
 
-    # 1. Accept pending clarification ("use LOAD_KW" / "uppercase flags" / "yes")
     if re.search(r"\b(?:use\s+load[_\s]?kw|switch\s+to\s+load[_\s]?kw|converted\s+load)\b", low):
         for f in spec.filters:
             if f["field"].upper() == "LOAD":
@@ -318,15 +571,12 @@ def _apply_offline_refinement(
             pending.clear()
             return True, "Applied suggestion(s): " + ", ".join(applied_msgs) + ".", []
 
-    # 2. Clear / remove filters or limit
     if re.search(r"\b(?:clear|remove|drop)\s+all\s+filters?\b", low):
         spec.filters = []
         return True, "Cleared all filters.", []
-
     if re.search(r"\b(?:remove|clear|drop)\s+(?:top|limit)\b", low):
         spec.limit = None
         return True, "Removed row limit.", []
-
     if re.search(r"\b(?:remove|clear|drop)\s+(?:column|cross[-\s]?tab)\b", low):
         spec.col_field = None
         return True, "Removed column cross-tab.", []
@@ -335,28 +585,21 @@ def _apply_offline_refinement(
     if m_rm:
         target = _match_field(m_rm.group(1), lookup)
         if target:
-            before_f = len(spec.filters)
-            before_v = len(spec.value_fields)
+            before_f, before_v = len(spec.filters), len(spec.value_fields)
             spec.filters = [f for f in spec.filters if f["field"].upper() != target.upper()]
             spec.value_fields = [v for v in spec.value_fields if v["field"].upper() != target.upper()]
             if not spec.value_fields:
-                fallback = "ACCT_ID" if "ACCT_ID" in available_fields else available_fields[0]
-                spec.value_fields = [{"field": fallback, "agg": "COUNT (Records)", "label": make_value_label(fallback, "COUNT (Records)")}]
+                fb = "ACCT_ID" if "ACCT_ID" in available_fields else available_fields[0]
+                spec.value_fields = [{"field": fb, "agg": "COUNT (Records)", "label": make_value_label(fb, "COUNT (Records)")}]
             if len(spec.filters) != before_f or len(spec.value_fields) != before_v:
                 return True, f"Removed `{target}` from the query.", []
 
-    # 3. Top N / Limit N
     m_top = re.match(r"^(?:show\s+|give\s+)?(?:top|first|limit)\s+(\d+)(?:\s+rows?)?$", user_text.strip(), re.IGNORECASE)
     if m_top:
         spec.limit = max(1, int(m_top.group(1)))
         return True, f"Set result limit to **Top {spec.limit}** rows.", []
 
-    # 4. Change grouping / rows ("group by division", "instead by circle, supply type")
-    m_grp = re.match(
-        r"^(?:group\s+by|instead\s+(?:group\s+)?by|change\s+rows?\s+to|rows?\s*[:=]?)\s+(.+)$",
-        user_text.strip(),
-        re.IGNORECASE,
-    )
+    m_grp = re.match(r"^(?:group\s+by|instead\s+(?:group\s+)?by|change\s+rows?\s+to|rows?\s*[:=]?)\s+(.+)$", user_text.strip(), re.IGNORECASE)
     if m_grp:
         new_rows = _find_all_fields_in_order(m_grp.group(1), lookup)
         if new_rows:
@@ -365,12 +608,7 @@ def _apply_offline_refinement(
                 spec.col_field = None
             return True, f"Updated row grouping to {', '.join(f'`{r}`' for r in new_rows)}.", []
 
-    # 5. Add / set column cross-tab ("split by CON_STATUS", "across LOAD_UNIT")
-    m_col = re.match(
-        r"^(?:also\s+)?(?:split\s+(?:columns?\s+)?by|cross[-\s]?tab\s+by|columns?\s*[:=]?|across|vs\.?)\s+(.+)$",
-        user_text.strip(),
-        re.IGNORECASE,
-    )
+    m_col = re.match(r"^(?:also\s+)?(?:split\s+(?:columns?\s+)?by|cross[-\s]?tab\s+by|columns?\s*[:=]?|across|vs\.?)\s+(.+)$", user_text.strip(), re.IGNORECASE)
     if m_col:
         c_hit = _match_field(m_col.group(1), lookup)
         if c_hit:
@@ -379,20 +617,11 @@ def _apply_offline_refinement(
             spec.col_field = c_hit
             return True, f"Added column cross-tab on **`{c_hit}`**.", []
 
-    # 6. Add metric(s) ("add total outstanding", "also show average load kw")
-    m_add_m = re.match(
-        r"^(?:also\s+)?(?:add|include|show|plus)\s+(?:metric\s+|value\s+)?(.+)$",
-        user_text.strip(),
-        re.IGNORECASE,
-    )
+    m_add_m = re.match(r"^(?:also\s+)?(?:add|include|show|plus)\s+(?:metric\s+|value\s+)?(.+)$", user_text.strip(), re.IGNORECASE)
     if m_add_m and not re.search(r"\b(?:filter|where|only|>=|<=|!=|=|>|<|\bis\b|\bin\b|contains)\b", m_add_m.group(1), re.IGNORECASE):
-        body = m_add_m.group(1).strip()
         added: List[str] = []
-        agg_re = re.compile(
-            r"\b(distinct\s+count|unique\s+count|count\s+distinct|distinct|unique|count|total|sum|average|avg|mean|min|max)\b(?:\s+of)?\s*(.*)$",
-            re.IGNORECASE,
-        )
-        for chunk in re.split(r"\s*(?:,|\band\b|&|\+)\s*", body, flags=re.IGNORECASE):
+        agg_re = re.compile(r"\b(distinct\s+count|unique\s+count|count\s+distinct|distinct|unique|count|total|sum|average|avg|mean|min|max)\b(?:\s+of)?\s*(.*)$", re.IGNORECASE)
+        for chunk in re.split(r"\s*(?:,|\band\b|&|\+)\s*", m_add_m.group(1).strip(), flags=re.IGNORECASE):
             part = chunk.strip(" ,.;:")
             if not part:
                 continue
@@ -415,12 +644,7 @@ def _apply_offline_refinement(
         if added:
             return True, "Added metric(s): " + ", ".join(f"**`{a}`**" for a in added) + ".", []
 
-    # 7. Add/replace filter ("filter OPR_FLG = Y", "only KESCO", "where load kw >= 10")
-    m_flt = re.match(
-        r"^(?:only|filter(?:\s+by)?|add\s+filter|where|and|with)\s+(.+)$",
-        user_text.strip(),
-        re.IGNORECASE,
-    )
+    m_flt = re.match(r"^(?:only|filter(?:\s+by)?|add\s+filter|where|and|with)\s+(.+)$", user_text.strip(), re.IGNORECASE)
     if m_flt:
         new_flts = _parse_criteria_clause(m_flt.group(1), lookup, available_fields, notes, warnings)
         if new_flts:
@@ -429,8 +653,7 @@ def _apply_offline_refinement(
                 spec.filters.append(nf)
             return True, "Updated filter(s).", warnings
 
-    # Bare single condition (e.g. "OPR_FLG = Y" or "KESCO")
-    if re.search(r"(>=|<=|!=|<>|=|>|<|\bcontains\b|\blike\b|\bis\b|\bin\b)", user_text, re.IGNORECASE):
+    if re.search(r"(>=|<=|!=|<>|=|>|<|\bcontains\b|\blike\b|\bis\b|\bin\b|\bmust\s+be\b|\bshould\s+be\b)", user_text, re.IGNORECASE):
         if not re.search(r"\bwise\b|\bgroup\s+by\b|\bcount\b|\bsum\b", user_text, re.IGNORECASE):
             new_flts = _parse_criteria_clause(user_text, lookup, available_fields, notes, warnings)
             if new_flts:
@@ -438,7 +661,6 @@ def _apply_offline_refinement(
                     spec.filters = [f for f in spec.filters if not (f["field"].upper() == nf["field"].upper() and f["op"] == nf["op"])]
                     spec.filters.append(nf)
                 return True, "Added filter condition(s).", warnings
-
     return False, "", []
 
 
@@ -447,19 +669,18 @@ def run_agent_turn(
     user_message: str,
     available_fields: Sequence[str],
     config: AppConfig = CONFIG,
+    period_label: str = "",
+    column_samples: Optional[Dict[str, List[str]]] = None,
     runtime_provider: str = "",
     runtime_api_key: str = "",
     runtime_base_url: str = "",
     runtime_model: str = "",
 ) -> AgentTurnResult:
-    """
-    Processes one user chat message, updates `state`, and returns an `AgentTurnResult`.
-    Never runs DuckDB queries — only updates `draft_sql` or signals `action="run"` / `"reset"`.
-    """
+    """Processes one user message using the selected LLM brain (Gemini default) or smart offline fallback."""
     msg = str(user_message or "").strip()
     if not msg:
         return AgentTurnResult(
-            reply="Please describe what summary you want (for example: *DISCOM wise count of consumers and total outstanding where load kw >= 5 and OPR_FLG is Y*).",
+            reply="Please describe what summary you want.",
             draft_sql=state.draft_sql,
             spec=state.spec or NLQuerySpec(raw_prompt=""),
             provider_used=state.last_provider,
@@ -468,7 +689,6 @@ def run_agent_turn(
     state.messages.append({"role": "user", "content": msg})
     low = msg.lower()
 
-    # Explicit reset
     if low in {"reset", "start over", "new chat", "clear"}:
         state.messages = []
         state.spec = None
@@ -482,7 +702,6 @@ def run_agent_turn(
             provider_used="offline-agent",
         )
 
-    # Explicit run confirmation
     if low in {"run", "execute", "go", "submit", "run sql", "run it", "proceed"}:
         if state.draft_sql:
             reply = "Executing your final DuckDB SQL query now..."
@@ -498,11 +717,13 @@ def run_agent_turn(
         state.messages.append({"role": "assistant", "content": reply})
         return AgentTurnResult(reply=reply, draft_sql="", spec=NLQuerySpec(raw_prompt=""), provider_used="offline-agent")
 
-    # Optional LLM turn (schema-only; falls back cleanly to offline agent)
-    llm_res = _try_llm_turn(
+    # 1. Try selected live LLM brain (default: Gemini)
+    llm_res, fallback_note = _try_llm_turn(
         state=state,
         available_fields=available_fields,
         config=config,
+        period_label=period_label,
+        column_samples=column_samples,
         runtime_provider=runtime_provider,
         runtime_api_key=runtime_api_key,
         runtime_base_url=runtime_base_url,
@@ -515,7 +736,18 @@ def run_agent_turn(
         state.messages.append({"role": "assistant", "content": llm_res.reply})
         return llm_res
 
-    # Offline conversational slot-filling & multi-turn refinement
+    # 2. Smart offline derived BILLED_Flag handler
+    smart_billed = _build_offline_billed_flag_sql(msg, available_fields, period_label, config)
+    if smart_billed is not None:
+        if fallback_note:
+            smart_billed.reply = f"*(Offline mode — {fallback_note})*\n\n" + smart_billed.reply
+        state.spec = smart_billed.spec
+        state.draft_sql = smart_billed.draft_sql
+        state.last_provider = smart_billed.provider_used
+        state.messages.append({"role": "assistant", "content": smart_billed.reply})
+        return smart_billed
+
+    # 3. Offline conversational refinement
     if state.spec is not None and state.spec.row_fields:
         candidate_spec = copy.deepcopy(state.spec)
         handled, prefix, ref_warns = _apply_offline_refinement(
@@ -528,45 +760,62 @@ def run_agent_turn(
             state.spec = candidate_spec
             state.draft_sql = new_sql
             state.last_provider = "offline-agent"
-            parts = [prefix, _format_summary_bullets(candidate_spec)]
+            parts = ([f"*(Offline mode — {fallback_note})*"] if fallback_note else []) + [prefix, _format_summary_bullets(candidate_spec)]
             if clarifs:
                 parts.append("**Please confirm:**\n" + "\n".join(f"- {q}" for q in clarifs))
             else:
-                parts.append("Review the **Draft SQL** below — reply with any changes (e.g. *add total outstanding*, *top 10*, *group by division*), or click **Run Final SQL**.")
+                parts.append("Review the **Draft SQL** below — reply with any changes, or click **Run Final SQL**.")
             reply = "\n\n".join(parts)
             state.messages.append({"role": "assistant", "content": reply})
-            return AgentTurnResult(
-                reply=reply,
-                draft_sql=new_sql,
-                spec=candidate_spec,
-                provider_used="offline-agent",
-                clarifications=clarifs,
-            )
+            return AgentTurnResult(reply=reply, draft_sql=new_sql, spec=candidate_spec, provider_used="offline-agent", clarifications=clarifs)
 
-    # Fresh full natural-language query parse
+    # 4. Fresh deterministic parse
     new_spec = parse_nl_deterministic(msg, available_fields, config=config)
     new_sql = format_editable_sql(new_spec, table_name="master_data")
     clarifs = _analyze_clarifications(new_spec, msg, available_fields, state.pending_suggestions)
     state.spec = new_spec
     state.draft_sql = new_sql
     state.last_provider = "offline-agent"
-
-    parts = [
+    parts = ([f"*(Offline mode — {fallback_note})*"] if fallback_note else []) + [
         "I prepared a draft DuckDB SQL query based on your request:",
         _format_summary_bullets(new_spec),
     ]
     if clarifs:
         parts.append("**Quick check before running:**\n" + "\n".join(f"- {q}" for q in clarifs))
-    parts.append(
-        "You can keep chatting to refine it (e.g. *add total billed amount*, *filter only KESCO*, *group by division*, *split by CON_STATUS*, *top 15*), "
-        "edit the SQL directly, or click **Run Final SQL**."
-    )
+    parts.append("Keep chatting to refine it, edit the SQL directly, or click **Run Final SQL**.")
     reply = "\n\n".join(parts)
     state.messages.append({"role": "assistant", "content": reply})
-    return AgentTurnResult(
-        reply=reply,
-        draft_sql=new_sql,
-        spec=new_spec,
-        provider_used="offline-agent",
-        clarifications=clarifs,
+    return AgentTurnResult(reply=reply, draft_sql=new_sql, spec=new_spec, provider_used="offline-agent", clarifications=clarifs)
+
+
+def repair_sql_after_error(
+    state: AgentSessionState,
+    failed_sql: str,
+    duckdb_error: str,
+    available_fields: Sequence[str],
+    config: AppConfig = CONFIG,
+    period_label: str = "",
+    column_samples: Optional[Dict[str, List[str]]] = None,
+    runtime_provider: str = "",
+    runtime_api_key: str = "",
+    runtime_base_url: str = "",
+    runtime_model: str = "",
+) -> AgentTurnResult:
+    """Feeds a DuckDB execution error back to the selected Agent brain for automatic SQL diagnosis & repair."""
+    diag_prompt = (
+        "The DuckDB SQL query failed when executed. Please diagnose the error and return a fixed read-only SELECT query.\n"
+        f"Failed SQL:\n{failed_sql}\n\n"
+        f"DuckDB Error:\n{duckdb_error}"
+    )
+    return run_agent_turn(
+        state=state,
+        user_message=diag_prompt,
+        available_fields=available_fields,
+        config=config,
+        period_label=period_label,
+        column_samples=column_samples,
+        runtime_provider=runtime_provider,
+        runtime_api_key=runtime_api_key,
+        runtime_base_url=runtime_base_url,
+        runtime_model=runtime_model,
     )

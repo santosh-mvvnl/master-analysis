@@ -59,7 +59,16 @@ from nl_query_builder import (
     parse_sql_to_pivot_spec,
     suggest_sql_corrections,
 )
-from sql_agent import AgentSessionState, run_agent_turn
+from sql_agent import (
+    BRAIN_LABEL_MAP,
+    BRAIN_OPTIONS,
+    AgentSessionState,
+    repair_sql_after_error,
+    resolve_brain_status,
+    run_agent_turn,
+    sample_column_formats,
+    test_llm_connection,
+)
 from duckdb_pivot_engine import (
     build_detail_sql,
     build_pivot_sql,
@@ -1052,17 +1061,48 @@ with st.sidebar:
     ACTIVE_CONFIG = dc_replace(CONFIG, case_insensitive_filters=bool(opt_case_ins))
 
     st.markdown("---")
-    with st.expander("SQL Agent Brain (Optional LLM)", expanded=False):
+    with st.expander("SQL Agent Brain", expanded=not bool(CONFIG.gemini_api_key or st.session_state.get("ai_api_key_in"))):
+        _brain_ids = [b[0] for b in BRAIN_OPTIONS]
+        _default_idx = _brain_ids.index(CONFIG.nl_llm_provider) if CONFIG.nl_llm_provider in _brain_ids else 0
         ai_provider = st.selectbox(
-            "Provider:",
-            options=["auto", "offline", "gemini", "openai_compatible"],
-            index=0,
+            "Select AI Brain:",
+            options=_brain_ids,
+            index=_default_idx,
+            format_func=lambda k: BRAIN_LABEL_MAP.get(k, k),
             key="ai_provider_sel",
-            help="Offline works immediately with zero API key. Optional LLM sends schema column names only — never raw consumer data.",
+            help="Google Gemini (GEMINI_API_KEY) is the default. Only schema column names, period label, and small non-PII format samples are sent — never consumer identities.",
         )
-        ai_api_key = st.text_input("API Key (optional):", type="password", key="ai_api_key_in", placeholder="Uses GEMINI_API_KEY / NL_LLM_API_KEY env if blank")
-        ai_base_url = st.text_input("Base URL (OpenAI/Ollama):", value=CONFIG.nl_llm_base_url, key="ai_base_url_in")
-        ai_model = st.text_input("Model override:", value="", key="ai_model_in", placeholder="e.g. gemini-2.0-flash or gpt-4o-mini")
+        ai_api_key = ""
+        ai_base_url = ""
+        ai_model = ""
+        if ai_provider == "gemini":
+            ai_api_key = st.text_input(
+                "GEMINI_API_KEY:",
+                type="password",
+                key="ai_api_key_in",
+                placeholder="Uses GEMINI_API_KEY env var if blank",
+            )
+            ai_model = st.text_input("Gemini Model:", value=CONFIG.gemini_model, key="ai_gem_model_in")
+        elif ai_provider == "ollama":
+            ai_base_url = st.text_input("Ollama Base URL:", value=CONFIG.ollama_base_url, key="ai_ollama_url_in")
+            ai_model = st.text_input("Ollama Model:", value=CONFIG.ollama_model, key="ai_ollama_model_in")
+        else:
+            ai_api_key = st.text_input(
+                "NL_LLM_API_KEY:",
+                type="password",
+                key="ai_oai_key_in",
+                placeholder="Uses NL_LLM_API_KEY env var if blank",
+            )
+            ai_base_url = st.text_input("Base URL:", value=CONFIG.nl_llm_base_url, key="ai_base_url_in")
+            ai_model = st.text_input("Model:", value=CONFIG.nl_llm_model, key="ai_model_in")
+
+        if st.button("Test Brain Connection", key="btn_test_llm", use_container_width=True):
+            with st.spinner("Testing connection..."):
+                ok_conn, msg_conn = test_llm_connection(ai_provider, ai_api_key, ai_base_url, ai_model, config=CONFIG)
+            if ok_conn:
+                st.success(msg_conn)
+            else:
+                st.warning(msg_conn)
 
     files_sig = compute_files_signature(
         [
@@ -1408,25 +1448,35 @@ def _execute_final_sql(final_sql_raw: str) -> None:
                 "content": f"Done! Executed SQL in **{ed_elapsed:.2f} s** across **{format_in(len(nonempty_files))}** file(s) — **{format_in(ed_total)}** matching consumer row(s), **{format_in(len(ed_df))}** result row(s). Scroll down to review the summary and click any blue value to download its consumer-wise `.csv` list.",
             }
         )
+        st.session_state.pop("last_sql_error", None)
         st.rerun()
     except Exception as exc:
         logger.exception("Final SQL execution failed")
         err_msg = f"SQL execution error: {exc}"
+        st.session_state["last_sql_error"] = (clean_sql, str(exc))
         st.error(err_msg)
-        agent_state.messages.append({"role": "assistant", "content": f"Execution failed: `{exc}`\n\nReply with how you want to adjust the query, or fix it in the Draft SQL editor below."})
+        agent_state.messages.append({"role": "assistant", "content": f"Execution failed: `{exc}`\n\nClick **Ask Agent to Fix Error** below or reply with how you want to adjust the query."})
 
 
 # Header action bar inside workspace
 ag_h1, ag_h2, ag_h3, ag_h4 = st.columns([2.6, 1.1, 1.1, 0.8])
 with ag_h1:
     st.markdown("### SQL Analytics Agent")
-    _brain_lbl = (
-        f"Live LLM ({ai_provider})"
-        if (ai_provider in ("gemini", "openai_compatible") and (ai_api_key or CONFIG.gemini_api_key or CONFIG.nl_llm_api_key))
-        or (ai_provider == "auto" and (CONFIG.gemini_api_key or CONFIG.nl_llm_api_key))
-        else "Offline Schema-Aware Agent (No API key needed)"
+    _p_id, _p_live, _brain_lbl = resolve_brain_status(
+        CONFIG,
+        runtime_provider=ai_provider,
+        runtime_api_key=ai_api_key,
+        runtime_base_url=ai_base_url,
+        runtime_model=ai_model,
     )
-    st.caption(f"Brain: **{_brain_lbl}** — Chat to build & refine your query, then submit **Run Final SQL**.")
+    _badge_color = "#166534" if _p_live else "#92400E"
+    _badge_bg = "#DCFCE7" if _p_live else "#FEF3C7"
+    render_html(
+        f'<span style="display:inline-block; background:{_badge_bg}; color:{_badge_color}; '
+        f'font-size:12px; font-weight:600; padding:2px 10px; border-radius:999px; margin-bottom:4px;">'
+        f'{html.escape(_brain_lbl)}</span>'
+    )
+    st.caption("Chat to build & refine your query, then submit **Run Final SQL**. Only schema & small non-PII format samples are shared with your selected brain.")
 with ag_h2:
     with st.popover("Column & Value Peek", use_container_width=True):
         peek_col = st.selectbox("Inspect column:", options=ALL_SELECTABLE_FIELDS, key="ag_peek_col")
@@ -1491,11 +1541,14 @@ with st.container(border=True):
             for idx, ex_txt in enumerate(EXAMPLE_NL_PROMPTS[:3]):
                 short_lbl = ex_txt[:46] + ("..." if len(ex_txt) > 46 else "")
                 if ex_cols[idx].button(short_lbl, key=f"btn_ex_chip_{idx}", use_container_width=True):
+                    _col_samples = sample_column_formats(con, active_files, ex_txt, ALL_SELECTABLE_FIELDS, config=ACTIVE_CONFIG)
                     res = run_agent_turn(
                         agent_state,
                         ex_txt,
                         ALL_SELECTABLE_FIELDS,
                         config=ACTIVE_CONFIG,
+                        period_label=dynamic_period_label,
+                        column_samples=_col_samples,
                         runtime_provider=ai_provider,
                         runtime_api_key=ai_api_key,
                         runtime_base_url=ai_base_url,
@@ -1511,23 +1564,28 @@ with st.container(border=True):
 
 # Single Antigravity-style prompt input box
 chat_prompt = st.chat_input(
-    "Ask your SQL Agent (e.g. 'DISCOM wise count of consumers and total outstanding where load kw >= 5 and OPR_FLG is Y')..."
+    "Ask your SQL Agent (e.g. 'DISCOM wise count of consumers and billed consumers based on last bill date where opr flag must be Y')..."
 )
 if chat_prompt:
-    turn_res = run_agent_turn(
-        agent_state,
-        chat_prompt,
-        ALL_SELECTABLE_FIELDS,
-        config=ACTIVE_CONFIG,
-        runtime_provider=ai_provider,
-        runtime_api_key=ai_api_key,
-        runtime_base_url=ai_base_url,
-        runtime_model=ai_model,
-    )
+    with st.spinner("Sampling dataset formats & thinking..."):
+        _col_samples = sample_column_formats(con, active_files, chat_prompt, ALL_SELECTABLE_FIELDS, config=ACTIVE_CONFIG)
+        turn_res = run_agent_turn(
+            agent_state,
+            chat_prompt,
+            ALL_SELECTABLE_FIELDS,
+            config=ACTIVE_CONFIG,
+            period_label=dynamic_period_label,
+            column_samples=_col_samples,
+            runtime_provider=ai_provider,
+            runtime_api_key=ai_api_key,
+            runtime_base_url=ai_base_url,
+            runtime_model=ai_model,
+        )
     if turn_res.action == "reset":
         st.session_state.pop("nl_sql_editor", None)
         st.session_state.pop("latest_pivot_df", None)
         st.session_state.pop("raw_sql_only_df", None)
+        st.session_state.pop("last_sql_error", None)
         st.rerun()
     elif turn_res.action == "run" and turn_res.draft_sql:
         st.session_state["pending_nl_sql_editor"] = turn_res.draft_sql
@@ -1537,7 +1595,7 @@ if chat_prompt:
             st.session_state["pending_nl_sql_editor"] = turn_res.draft_sql
         st.rerun()
 
-# Live Draft SQL Card (editable + suggestive corrections + final submission button)
+# Live Draft SQL Card (editable + suggestive corrections + error self-repair + final submission button)
 if agent_state.draft_sql or st.session_state.get("nl_sql_editor"):
     with st.container(border=True):
         st.markdown("##### Draft DuckDB SQL (`master_data` view) — Review, Edit & Submit")
@@ -1554,7 +1612,7 @@ if agent_state.draft_sql or st.session_state.get("nl_sql_editor"):
         if diag["suggestions"]:
             st.info("**Suggestive SQL Corrections:**\n" + "\n".join(f"- {s}" for s in diag["suggestions"]))
 
-        sb1, sb2, sb3 = st.columns([1.8, 1.5, 2.7])
+        sb1, sb2, sb3, sb4 = st.columns([1.6, 1.4, 1.5, 2.0])
         with sb1:
             run_final_clicked = st.button("Run Final SQL", key="btn_run_final_sql", type="primary", use_container_width=True)
         with sb2:
@@ -1564,10 +1622,25 @@ if agent_state.draft_sql or st.session_state.get("nl_sql_editor"):
                 st.session_state["pending_nl_sql_editor"] = diag["corrected_sql"]
                 st.rerun()
         with sb3:
+            _has_err = "last_sql_error" in st.session_state
+            if st.button("Ask Agent to Fix Error", key="btn_agent_repair_sql", disabled=not _has_err, use_container_width=True):
+                f_sql, f_err = st.session_state["last_sql_error"]
+                with st.spinner("Diagnosing DuckDB error & drafting fix..."):
+                    _col_samples = sample_column_formats(con, active_files, f_sql + " " + f_err, ALL_SELECTABLE_FIELDS, config=ACTIVE_CONFIG)
+                    rep_res = repair_sql_after_error(
+                        agent_state, f_sql, f_err, ALL_SELECTABLE_FIELDS,
+                        config=ACTIVE_CONFIG, period_label=dynamic_period_label,
+                        column_samples=_col_samples, runtime_provider=ai_provider,
+                        runtime_api_key=ai_api_key, runtime_base_url=ai_base_url, runtime_model=ai_model,
+                    )
+                if rep_res.draft_sql:
+                    st.session_state["pending_nl_sql_editor"] = rep_res.draft_sql
+                st.session_state.pop("last_sql_error", None)
+                st.rerun()
+        with sb4:
             st.caption(
                 f"Scope: **{format_in(len(active_files))}** file(s) | "
-                f"Mode: **{'Original CSV/GZ' if active_parquet_mode == MODE_NONE else 'Parquet Cache'}** | "
-                "Hyperlinks download consumer-wise `.csv` lists (1:1 parity)."
+                f"Mode: **{'Original CSV/GZ' if active_parquet_mode == MODE_NONE else 'Parquet Cache'}**"
             )
 
         if run_final_clicked:

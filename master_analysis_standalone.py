@@ -597,9 +597,20 @@ def parse_nl_cli(prompt: str, available_fields: Sequence[str]) -> Tuple[List[str
         w = (w[: m_lim.start()] + " " + w[m_lim.end() :]).strip()
 
     crit: List[str] = []
+    sents = [s.strip() for s in re.split(r"(?<=[A-Za-z0-9'\"])\.\s+", w) if s.strip()]
+    if len(sents) > 1:
+        kept_s: List[str] = []
+        cond_re = re.compile(r"\b(must\s+be|should\s+be|must\s+not\s+be|should\s+not\s+be|either\s+.+\s+or|contains|like|>=|<=|!=|<>|=)\b", re.IGNORECASE)
+        for i_s, s_txt in enumerate(sents):
+            if i_s > 0 and cond_re.search(s_txt) and not re.search(r"\b(?:wise|group\s+by|summary)\b", s_txt, re.IGNORECASE):
+                crit.append(s_txt.rstrip(".").strip())
+            else:
+                kept_s.append(s_txt)
+        w = ". ".join(kept_s).strip()
+
     m_wh = re.search(r"\b(?:where|having)\b\s+(.+)$", w, re.IGNORECASE)
     if m_wh:
-        crit.append(m_wh.group(1).strip())
+        crit.insert(0, m_wh.group(1).strip())
         w = w[: m_wh.start()].strip()
 
     col_f: Optional[str] = None
@@ -608,11 +619,13 @@ def parse_nl_cli(prompt: str, available_fields: Sequence[str]) -> Tuple[List[str
         col_f = _match(m_col.group(1))
         w = w[: m_col.start()].strip()
 
-    m_wise = re.search(r"^(.+?)[-\s]+wise\b", w, re.IGNORECASE)
+    m_wise = re.search(r"\b(?:generate|show|give|get|display|create)\s+([A-Za-z0-9_]+(?:\s*(?:,|and)\s*[A-Za-z0-9_]+)?)[-\s]+wise\b", w, re.IGNORECASE)
+    if not m_wise:
+        m_wise = re.search(r"([A-Za-z0-9_]+(?:\s*(?:,|and)\s*[A-Za-z0-9_]+)?)[-\s]+wise\b", w, re.IGNORECASE)
     if m_wise:
-        rz = re.sub(r"^(?:show|give|get|generate|list)\s+", "", m_wise.group(1), flags=re.IGNORECASE)
+        rz = m_wise.group(1).strip()
         rows = _find_all(rz)
-        mz = w[m_wise.end() :].strip(" ,:-")
+        mz = w[m_wise.end() :].strip(" ,:-.")
     else:
         rows, mz = [], w
 
@@ -673,11 +686,19 @@ def parse_nl_cli(prompt: str, available_fields: Sequence[str]) -> Tuple[List[str
                 if fc and val:
                     flts.append({"field": fc, "op": "LIKE", "value": val})
                     continue
-            m_eq = re.match(r"^(.+?)(?:\s*(!=|<>|=)\s*|\s+(not\s+in|in|is)\s+)(.+)$", c, re.IGNORECASE)
+            c_norm = re.sub(r"\s+only$", "", c, flags=re.IGNORECASE).strip()
+            m_eq = re.match(
+                r"^(.+?)(?:\s*(!=|<>|=)\s*|\s+(not\s+in|in|must\s+not\s+be|should\s+not\s+be|must\s+be|should\s+be|is)\s+)(.+)$",
+                c_norm,
+                re.IGNORECASE,
+            )
             if m_eq:
                 fc = _resolve_filter_col(m_eq.group(1))
                 op_r = re.sub(r"\s+", " ", (m_eq.group(2) or m_eq.group(3) or "").upper())
-                vs = [x.strip(" '\"") for x in re.split(r"\s*(?:,|\bor\b)\s*", m_eq.group(4), flags=re.IGNORECASE) if x.strip(" '\"")]
+                rhs = re.sub(r"^(?:either|any\s+of|one\s+of)\s+", "", m_eq.group(4).strip(), flags=re.IGNORECASE)
+                vs = [x.strip(" '\"") for x in re.split(r"\s*(?:,|\bor\b)\s*", rhs, flags=re.IGNORECASE) if x.strip(" '\"")]
+                if fc and fc.upper() == "BILL_CYC_CD":
+                    vs = [v.upper() for v in vs]
                 if fc and vs:
                     op = ("NOT IN" if len(vs) > 1 else "!=") if ("NOT" in op_r or op_r in {"!=", "<>"}) else ("IN" if len(vs) > 1 else "=")
                     flts.append({"field": fc, "op": op, "value": vs if "IN" in op else vs[0]})

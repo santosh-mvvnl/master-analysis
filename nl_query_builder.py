@@ -304,21 +304,24 @@ def _parse_criteria_clause(
                 notes.append(f"Filter: {f_col} LIKE '%{val}%'")
                 continue
 
-        # 5. NOT IN / IN / != / = / IS / ARE (optional spaces around =, !=, <>)
+        # 5. NOT IN / IN / != / = / IS / ARE / MUST BE / SHOULD BE (optional spaces around =, !=, <>)
+        # Strip trailing filler "only" and leading "either " for natural phrasing
+        c_norm = re.sub(r"\s+only$", "", c, flags=re.IGNORECASE).strip()
         m = re.match(
-            r"^(.+?)(?:\s*(!=|<>|=)\s*|\s+(not\s+in|in|is\s+not|not\s+equals|equals|is|are)\s+)(.+)$",
-            c,
+            r"^(.+?)(?:\s*(!=|<>|=)\s*|\s+(not\s+in|in|is\s+not|must\s+not\s+be|should\s+not\s+be|not\s+equals|equals|must\s+be|should\s+be|is|are)\s+)(.+)$",
+            c_norm,
             re.IGNORECASE,
         )
         if m:
             f_col = _resolve_col(m.group(1))
             raw_op = re.sub(r"\s+", " ", (m.group(2) or m.group(3) or "").lower())
-            vals = _parse_value_list(m.group(4))
+            rhs_clean = re.sub(r"^(?:either|any\s+of|one\s+of)\s+", "", m.group(4).strip(), flags=re.IGNORECASE)
+            vals = _parse_value_list(rhs_clean)
             if f_col and vals:
-                # Normalize DISCOM casing gently
+                # Normalize DISCOM casing gently; preserve raw casing on flag values so agent can clarify if lowercase
                 if f_col.upper() == "DISCOM":
                     vals = [_KNOWN_DISCOM_MAP.get(v.upper(), v.upper()) for v in vals]
-                if raw_op in {"not in", "is not", "not equals", "!=", "<>"}:
+                if raw_op in {"not in", "is not", "must not be", "should not be", "not equals", "!=", "<>"}:
                     op = "NOT IN" if len(vals) > 1 else "!="
                 else:
                     op = "IN" if len(vals) > 1 else "="
@@ -492,11 +495,25 @@ def parse_nl_deterministic(
         spec.notes.append(f"Limit: Top {spec.limit} rows")
         working = (working[: m_lim.start()] + " " + working[m_lim.end() :]).strip()
 
-    # 2. Separate result description from criteria clauses (`where` / `having` / `with filter`)
+    # 2. Separate multi-sentence criteria clauses (`where` / `having` OR sentences with `must be` / `should be` / `=`)
     criteria_parts: List[str] = []
+    sentences = [s.strip() for s in re.split(r"(?<=[A-Za-z0-9'\"])\.\s+", working) if s.strip()]
+    if len(sentences) > 1:
+        kept_sentences: List[str] = []
+        cond_sent_re = re.compile(
+            r"\b(must\s+be|should\s+be|must\s+not\s+be|should\s+not\s+be|either\s+.+\s+or|contains|like|>=|<=|!=|<>|=)\b",
+            re.IGNORECASE,
+        )
+        for idx_s, sent in enumerate(sentences):
+            if idx_s > 0 and cond_sent_re.search(sent) and not re.search(r"\b(?:wise|group\s+by|summary)\b", sent, re.IGNORECASE):
+                criteria_parts.append(sent.rstrip(".").strip())
+            else:
+                kept_sentences.append(sent)
+        working = ". ".join(kept_sentences).strip()
+
     m_where = re.search(r"\b(?:where|having|filtered\s+by|filter\s+by)\b\s+(.+)$", working, re.IGNORECASE)
     if m_where:
-        criteria_parts.append(m_where.group(1).strip())
+        criteria_parts.insert(0, m_where.group(1).strip())
         working = working[: m_where.start()].strip()
 
     # Extract trailing `for <DISCOM ...>` filter (e.g. "for KESCO and MVVNL")
@@ -525,13 +542,18 @@ def parse_nl_deterministic(
             spec.notes.append(f"Column cross-tab: {col_candidate}")
             working = working[: m_col.start()].strip()
 
-    # 4. Extract row dimensions (`X and Y wise`, `group by X, Y`, `by X`)
-    m_wise = re.search(r"^(.+?)[-\s]+wise\b", working, re.IGNORECASE)
-    if m_wise:
-        row_zone = m_wise.group(1)
-        row_zone = re.sub(r"^(?:show|give|get|generate|list|display|summary\s+of)\s+", "", row_zone, flags=re.IGNORECASE)
+    # 4. Extract row dimensions — anchor `... wise` to the nearest preceding field phrase (not earlier sentences!)
+    m_wise_local = re.search(
+        r"\b(?:generate|show|give|get|display|create)\s+([A-Za-z0-9_]+(?:\s*(?:,|and)\s*[A-Za-z0-9_]+)?)[-\s]+wise\b",
+        working,
+        re.IGNORECASE,
+    )
+    if not m_wise_local:
+        m_wise_local = re.search(r"([A-Za-z0-9_]+(?:\s*(?:,|and)\s*[A-Za-z0-9_]+)?)[-\s]+wise\b", working, re.IGNORECASE)
+    if m_wise_local:
+        row_zone = m_wise_local.group(1).strip()
         spec.row_fields = _find_all_fields_in_order(row_zone, lookup)
-        metrics_zone = working[m_wise.end() :].strip(" ,:-")
+        metrics_zone = working[m_wise_local.end() :].strip(" ,:-.")
     else:
         m_by = re.search(r"\b(?:group\s+by|grouped\s+by|per)\s+([a-zA-Z0-9_,\s]+?)(?=\s+(?:show|with|for|having)|$)", working, re.IGNORECASE)
         if m_by:

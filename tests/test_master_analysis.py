@@ -969,3 +969,62 @@ def test_sql_agent_multi_turn_conversation_and_clarifications():
     assert t7.action == "reset"
     assert st.draft_sql == ""
     assert st.spec is None
+
+
+def test_sql_agent_billed_flag_prompt_brains_and_pii_safe_sampler(sample_env):
+    """Covers exact BILLED_Flag prompt, Gemini default brain, period pattern, PII-safe format sampling, and standalone sync."""
+    from config import CONFIG
+    from sql_agent import (
+        BRAIN_OPTIONS,
+        AgentSessionState,
+        derive_period_pattern,
+        repair_sql_after_error,
+        resolve_brain_status,
+        run_agent_turn,
+        sample_column_formats,
+    )
+    import master_analysis_standalone as mas
+
+    # Default brain is Google Gemini (GEMINI_API_KEY) with all 3 options present
+    assert [b[0] for b in BRAIN_OPTIONS] == ["gemini", "ollama", "openai_compatible"]
+    assert CONFIG.nl_llm_provider == "gemini"
+    pid, _live, badge = resolve_brain_status(CONFIG, runtime_provider="gemini", runtime_api_key="")
+    assert pid == "gemini" and "Gemini" in badge
+
+    # Period token derivation
+    assert derive_period_pattern("November 2026") == "NOV-2026"
+    assert derive_period_pattern("October 2026") == "OCT-2026"
+
+    # Exact user prompt (multi-sentence, 'must be', 'should be either mri or hv only', BILLED_Flag)
+    avail = ["DISCOM", "ACCT_ID", "LAST_BILL_DATE", "OPR_FLG", "BILL_CYC_CD", "NAME", "MOBILE_NO", "ADDRESS"]
+    prompt = (
+        "generate the summary with a column inserted as BILLED_Flag based on last bill date "
+        "and generate discom wise summary of total number of consumers and billed consumers. "
+        "opr flag must be Y and bill cycle code should be either mri or hv only."
+    )
+    st = AgentSessionState()
+    res = run_agent_turn(st, prompt, avail, period_label="November 2026", runtime_provider="offline")
+    assert "BILLED_Flag" in res.reply or "Billed_Consumers" in res.draft_sql
+    assert "NOV-2026" in res.draft_sql
+    assert "UPPER(TRIM(\"OPR_FLG\")) = 'Y'" in res.draft_sql
+    assert "IN ('MRI', 'HV')" in res.draft_sql
+    assert 'GROUP BY "DISCOM"' in res.draft_sql
+
+    # PII-safe format sampling excludes NAME, MOBILE_NO, ADDRESS, ACCT_ID
+    con, _data_dir, files, _tmp = sample_env
+    samples = sample_column_formats(
+        con, files, "check NAME MOBILE_NO ADDRESS ACCT_ID OPR_FLG BILL_CYC_CD", avail, config=CONFIG
+    )
+    for pii_col in ("NAME", "MOBILE_NO", "ADDRESS", "ACCT_ID"):
+        assert pii_col not in samples
+    assert "OPR_FLG" in samples
+
+    # Standalone CLI parser handles same multi-sentence natural filter phrasing
+    r_cli, _c_cli, _v_cli, flts_cli, _l_cli = mas.parse_nl_cli(prompt, avail)
+    assert r_cli == ["DISCOM"]
+    assert any(f["field"] == "OPR_FLG" and f["op"] == "=" and f["value"] == "Y" for f in flts_cli)
+    assert any(f["field"] == "BILL_CYC_CD" and f["op"] == "IN" and f["value"] == ["MRI", "HV"] for f in flts_cli)
+
+    # Error self-repair runs cleanly without crashing
+    rep = repair_sql_after_error(st, res.draft_sql, "Binder Error: bad col", avail, period_label="November 2026", runtime_provider="offline")
+    assert isinstance(rep.reply, str) and len(rep.reply) > 0

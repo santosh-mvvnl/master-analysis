@@ -22,7 +22,9 @@ ENV/
 
 # Local exports & logs
 /output/
+/logs/
 *.log
+*.jsonl
 .env
 
 # Large data files

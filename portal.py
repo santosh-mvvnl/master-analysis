@@ -69,6 +69,7 @@ from sql_agent import (
     sample_column_formats,
     test_llm_connection,
 )
+from pipeline.ui_panel import render_billing_workflow_panel
 from duckdb_pivot_engine import (
     build_detail_sql,
     build_pivot_sql,
@@ -1464,6 +1465,19 @@ def _execute_final_sql(final_sql_raw: str) -> None:
         st.error(err_msg)
         agent_state.messages.append({"role": "assistant", "content": f"Execution failed: `{exc}`\n\nClick **Ask Agent to Fix Error** below or reply with how you want to adjust the query."})
 
+
+# Option A: Single AI Agent + 5-Stage Deterministic Monthly Billing Workflow
+render_billing_workflow_panel(
+    active_data_dir=active_data_dir,
+    active_mapping_path=active_mapping_path,
+    active_parquet_mode=active_parquet_mode,
+    ai_provider=ai_provider,
+    ai_api_key=ai_api_key,
+    ai_base_url=ai_base_url,
+    ai_model=ai_model,
+    case_insensitive=bool(opt_case_ins),
+    config=CONFIG,
+)
 
 # Header action bar inside workspace
 ag_h1, ag_h2, ag_h3, ag_h4 = st.columns([2.6, 1.1, 1.1, 0.8])

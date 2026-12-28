@@ -825,3 +825,268 @@ def repair_sql_after_error(
         runtime_base_url=runtime_base_url,
         runtime_model=runtime_model,
     )
+
+
+# ----------------- SINGLE-AGENT WORKFLOW INTENT & SUMMARY HELPERS -----------------
+_MONTH_NAMES_ORDERED = (
+    ("january", "01", "January"), ("february", "02", "February"), ("march", "03", "March"),
+    ("april", "04", "April"), ("may", "05", "May"), ("june", "06", "June"),
+    ("july", "07", "July"), ("august", "08", "August"), ("september", "09", "September"),
+    ("october", "10", "October"), ("november", "11", "November"), ("december", "12", "December"),
+    ("jan", "01", "January"), ("feb", "02", "February"), ("mar", "03", "March"),
+    ("apr", "04", "April"), ("jun", "06", "June"), ("jul", "07", "July"),
+    ("aug", "08", "August"), ("sep", "09", "September"), ("sept", "09", "September"),
+    ("oct", "10", "October"), ("nov", "11", "November"), ("dec", "12", "December"),
+)
+_KNOWN_DISCOM_CANON = {
+    "DVVNL": "DVVNL", "KESCO": "KESCO", "MVVNL": "MVVNL",
+    "PUVVNL": "PuVVNL", "PUVNL": "PuVVNL", "PVVNL": "PVVNL",
+}
+
+
+def _call_active_brain_json(
+    system_text: str,
+    user_text: str,
+    config: AppConfig = CONFIG,
+    runtime_provider: str = "",
+    runtime_api_key: str = "",
+    runtime_base_url: str = "",
+    runtime_model: str = "",
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Single guarded entry point invoking OpenAI (default), Gemini, or Ollama with zero PII."""
+    prov = (runtime_provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    if prov == "openai":
+        prov = "openai_compatible"
+    msgs = [{"role": "user", "content": user_text}]
+    try:
+        if prov == "openai_compatible":
+            key = runtime_api_key.strip() or config.nl_llm_api_key
+            url = runtime_base_url.strip() or config.nl_llm_base_url
+            if not key and "localhost" not in url and "127.0.0.1" not in url:
+                return None, "offline"
+            mdl = runtime_model.strip() or config.nl_llm_model
+            return _call_openai_compat(msgs, system_text, key, url, mdl), f"llm:openai_compatible:{mdl}"
+        if prov == "gemini":
+            key = runtime_api_key.strip() or config.gemini_api_key
+            if not key:
+                return None, "offline"
+            mdl = runtime_model.strip() or config.gemini_model
+            return _call_gemini(msgs, system_text, key, mdl), f"llm:gemini:{mdl}"
+        if prov == "ollama":
+            url = runtime_base_url.strip() or config.ollama_base_url
+            mdl = runtime_model.strip() or config.ollama_model
+            return _call_openai_compat(msgs, system_text, "", url, mdl), f"llm:ollama:{mdl}"
+    except Exception as exc:
+        logger.warning("Single AI Agent call failed (%s); using deterministic fallback.", exc)
+    return None, "offline"
+
+
+def _extract_periods_deterministic(text: str) -> List[Tuple[str, str, str]]:
+    """Extracts ordered `(label, mmyyyy, token)` tuples like `('November 2026', '112026', 'NOV-2026')`."""
+    low = str(text or "").lower()
+    # Build regex matching "october and november 2026" or "november 2026"
+    month_pat = "|".join(sorted({m[0] for m in _MONTH_NAMES_ORDERED}, key=len, reverse=True))
+    lookup = {m[0]: (m[1], m[2]) for m in _MONTH_NAMES_ORDERED}
+    found: List[Tuple[str, str, str]] = []
+
+    pair_re = re.compile(rf"\b({month_pat})\s+(?:and|vs|versus|to|with)\s+({month_pat})\s+(\d{{4}})\b")
+    mp = pair_re.search(low)
+    if mp:
+        for grp_idx in (1, 2):
+            mm, full_name = lookup[mp.group(grp_idx)]
+            yr = mp.group(3)
+            found.append((f"{full_name} {yr}", f"{mm}{yr}", f"{full_name[:3].upper()}-{yr}"))
+        return found
+
+    single_re = re.compile(rf"\b({month_pat})\s+(\d{{4}})\b")
+    for m in single_re.finditer(low):
+        mm, full_name = lookup[m.group(1)]
+        yr = m.group(2)
+        tup = (f"{full_name} {yr}", f"{mm}{yr}", f"{full_name[:3].upper()}-{yr}")
+        if tup not in found:
+            found.append(tup)
+    if not found:
+        for m2 in re.finditer(r"\b(0[1-9]|1[0-2])(\d{4})\b", low):
+            mm, yr = m2.group(1), m2.group(2)
+            full_name = [x[2] for x in _MONTH_NAMES_ORDERED if x[1] == mm][0]
+            tup = (f"{full_name} {yr}", f"{mm}{yr}", f"{full_name[:3].upper()}-{yr}")
+            if tup not in found:
+                found.append(tup)
+    return found
+
+
+def extract_task_intent(
+    user_prompt: str,
+    config: AppConfig = CONFIG,
+    runtime_provider: str = "",
+    runtime_api_key: str = "",
+    runtime_base_url: str = "",
+    runtime_model: str = "",
+) -> Any:
+    """
+    Single AI Agent entry point extracting structured `ParsedTaskIntent`.
+    Always falls back cleanly to deterministic parsing when offline or key missing.
+    """
+    from models.task_models import ParsedTaskIntent, TaskIntent
+
+    raw = str(user_prompt or "").strip()
+    low = raw.lower()
+
+    # Deterministic baseline (always computed first so period tokens are guaranteed valid)
+    periods = _extract_periods_deterministic(raw)
+    discoms = [
+        canon for tok, canon in _KNOWN_DISCOM_CANON.items()
+        if re.search(rf"\b{tok.lower()}\b", low)
+    ]
+    discoms = list(dict.fromkeys(discoms))
+
+    intent_val = TaskIntent.FULL_REPORT
+    if any(k in low for k in ("compare", "mom", "month over month", "month-over-month", "versus", " vs ")):
+        intent_val = TaskIntent.MOM_COMPARISON
+    elif any(k in low for k in ("decline", "declining", "drop", "fallen", "decrease")):
+        intent_val = TaskIntent.DIVISION_DECLINE
+    elif "discom" in low and ("consumer" in low or "statistic" in low) and "report" not in low:
+        intent_val = TaskIntent.DISCOM_STATS
+    elif any(k in low for k in ("select ", "where ", "group by ", "top ")):
+        intent_val = TaskIntent.AD_HOC_SQL
+
+    billing_lbl = periods[-1][0] if periods else ""
+    month_hint = periods[-1][1] if periods else ""
+    period_tok = periods[-1][2] if periods else ""
+    comp_lbl = periods[0][0] if len(periods) >= 2 else ""
+    comp_hint = periods[0][1] if len(periods) >= 2 else ""
+    clarifs: List[str] = []
+    if not billing_lbl:
+        clarifs.append("Billing month/year was not stated explicitly; it will be derived from the selected source folder name.")
+
+    provider_used = "offline-intent"
+    if raw and (runtime_provider or "").lower().strip() != "offline":
+        sys_txt = (
+            "You classify UPPCL monthly billing analysis requests. Output strictly ONE JSON object:\n"
+            '{"intent":"full_report|mom_comparison|discom_stats|division_decline|ad_hoc_sql",'
+            '"billing_period_label":"Month YYYY or empty",'
+            '"comparison_period_label":"Month YYYY or empty",'
+            '"discom_filter":["DVVNL","KESCO","MVVNL","PuVVNL","PVVNL"],'
+            '"clarifications":["short question if ambiguous"]}\n'
+            "Never invent consumer numbers, emails, or missing periods."
+        )
+        obj, used = _call_active_brain_json(
+            sys_txt, raw, config=config,
+            runtime_provider=runtime_provider, runtime_api_key=runtime_api_key,
+            runtime_base_url=runtime_base_url, runtime_model=runtime_model,
+        )
+        if obj:
+            provider_used = used
+            try:
+                cand_intent = str(obj.get("intent") or "").strip().lower()
+                if cand_intent in {e.value for e in TaskIntent}:
+                    intent_val = TaskIntent(cand_intent)
+            except Exception:
+                pass
+            if not billing_lbl and obj.get("billing_period_label"):
+                llm_p = _extract_periods_deterministic(str(obj["billing_period_label"]))
+                if llm_p:
+                    billing_lbl, month_hint, period_tok = llm_p[0]
+            if not comp_lbl and obj.get("comparison_period_label"):
+                llm_c = _extract_periods_deterministic(str(obj["comparison_period_label"]))
+                if llm_c:
+                    comp_lbl, comp_hint = llm_c[0][0], llm_c[0][1]
+            llm_clar = [str(c).strip() for c in (obj.get("clarifications") or []) if str(c).strip()]
+            if llm_clar:
+                clarifs = llm_clar
+
+    return ParsedTaskIntent(
+        raw_prompt=raw,
+        intent=intent_val,
+        billing_period_label=billing_lbl,
+        period_token=period_tok,
+        month_folder_hint=month_hint,
+        comparison_period_label=comp_lbl,
+        comparison_month_hint=comp_hint,
+        discom_filter=discoms,
+        clarifications=clarifs,
+        provider_used=provider_used,
+    )
+
+
+def draft_executive_summary(
+    analytics_kpis: Dict[str, Any],
+    discom_summary: Sequence[Dict[str, Any]],
+    period_label: str,
+    missing_discoms: Sequence[str] = (),
+    warnings: Sequence[str] = (),
+    config: AppConfig = CONFIG,
+    runtime_provider: str = "",
+    runtime_api_key: str = "",
+    runtime_base_url: str = "",
+    runtime_model: str = "",
+) -> Tuple[List[str], str, str]:
+    """
+    Drafts strictly factual executive observations and email body prose from
+    PRE-COMPUTED aggregated KPIs ONLY (zero PII, zero invented figures).
+    Returns `(observations_list, email_body_text, provider_used)`.
+    """
+    tot_c = analytics_kpis.get("Total Distinct Consumers", "-")
+    elig_c = analytics_kpis.get("Eligible Consumers", "-")
+    billed_c = analytics_kpis.get("Billed Consumers", "-")
+    unbilled_c = analytics_kpis.get("Unbilled Consumers", "-")
+    bill_pct = analytics_kpis.get("Billing %", "-")
+    units = analytics_kpis.get("Total Units Sold", "-")
+    assess = analytics_kpis.get("Total CURRENT_ASSESSMENT (INR)", "-")
+    outst = analytics_kpis.get("Total Outstanding (INR)", "-")
+    coll_eff = analytics_kpis.get("Collection Efficiency (%)", "-")
+
+    obs: List[str] = [
+        f"Total distinct consumers: {tot_c}; Eligible: {elig_c}; Billed: {billed_c}; Unbilled: {unbilled_c} (Billing %: {bill_pct}).",
+        f"Total units sold: {units}; Total CURRENT_ASSESSMENT: {assess}; Total Outstanding: {outst}; Collection Efficiency: {coll_eff}%.",
+    ]
+    if missing_discoms:
+        obs.append(f"Missing DISCOM coverage in source data: {', '.join(missing_discoms)}.")
+    if warnings:
+        obs.append(f"Data quality/processing warnings noted: {len(warnings)} item(s) documented in the Data Quality sheet.")
+
+    def _det_body() -> str:
+        lines = [
+            "Dear Team,",
+            "",
+            f"Please find attached the UPPCL Billing Performance Report for {period_label or 'the selected period'}.",
+            "",
+            "Key Verified Highlights (from DuckDB master data):",
+            *[f"- {line}" for line in obs],
+            "",
+            "Detailed DISCOM-wise, Division-wise, Supply Type, Energy, Revenue, and Data Quality sheets are included in the attached workbook(s).",
+            "",
+            "Regards,",
+            "UPPCL Billing Analytics System",
+        ]
+        return "\n".join(lines)
+
+    body = _det_body()
+    used_prov = "deterministic-template"
+
+    if (runtime_provider or "").lower().strip() != "offline":
+        payload = {
+            "period": period_label,
+            "kpis": analytics_kpis,
+            "discom_count": len(discom_summary),
+            "missing_discoms": list(missing_discoms),
+            "warning_count": len(warnings),
+        }
+        sys_txt = (
+            "You draft concise, strictly factual UPPCL executive billing summaries using ONLY the provided JSON metrics. "
+            "Never invent, alter, or estimate any number, recipient, or conclusion. Output strictly ONE JSON object: "
+            '{"observations":["bullet 1","bullet 2"],"email_body":"plain text email body"}.'
+        )
+        obj, used = _call_active_brain_json(
+            sys_txt, json.dumps(payload, default=str), config=config,
+            runtime_provider=runtime_provider, runtime_api_key=runtime_api_key,
+            runtime_base_url=runtime_base_url, runtime_model=runtime_model,
+        )
+        if obj and isinstance(obj.get("observations"), list) and obj.get("email_body"):
+            clean_obs = [str(x).strip() for x in obj["observations"] if str(x).strip()]
+            if clean_obs:
+                obs = clean_obs
+                body = str(obj["email_body"]).strip()
+                used_prov = used
+
+    return obs, body, used_prov

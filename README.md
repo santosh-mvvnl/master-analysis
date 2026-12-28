@@ -50,6 +50,11 @@ python master_analysis_standalone.py ^
 python master_analysis_standalone.py --input "D:\Master Data\112026" --build-cache --audit
 python master_analysis_standalone.py --input "D:\Master Data\112026" --use-cache --compare-input "D:\Master Data\102026"
 
+# Run the Option A 5-stage deterministic billing workflow (OpenAI default, offline fallback if no key)
+python master_analysis_standalone.py --input "D:\Master Data\112026" --no-cache --workflow "Prepare the November 2026 Billing Performance Report for all DISCOMs."
+python master_analysis_standalone.py --input "D:\Master Data\112026" --use-cache --compare-input "D:\Master Data\102026" --workflow "Compare October and November 2026 billing performance."
+python master_analysis_standalone.py --input "D:\Master Data\112026" --no-cache --resume <TASK_ID> --approve-send --approved-by "Executive"
+
 # Direct read-only SQL file + case-insensitive filters + preset save/load
 python master_analysis_standalone.py --input "D:\Master Data\112026" --use-cache --sql-file query.sql
 python master_analysis_standalone.py --input "D:\Master Data\112026" --no-cache --case-insensitive --preset "MRI High Load"
@@ -70,7 +75,13 @@ python -m pytest -v
 - `duckdb_pivot_engine.py` — Parameterized DuckDB pivot/detail SQL (CSV & Parquet unified), dynamic batching/spilling, case-insensitive filters, cascading distinct lookups, parity checks, Indian formatter, tiered export engine & Rule #15 path pickers
 - `nl_query_builder.py` — 4-field structured & free-text NL → Pivot Spec / editable SQL translator with suggestive corrections & round-trip sync
 - `download_server.py` — Configurable bind-host (`127.0.0.1` default) opaque-token download server streaming single-pass 1:1 parity consumer-wise `.csv` lists on hyperlink click
-- `sql_agent.py` — Antigravity-style multi-turn conversational SQL Agent (OpenAI default, with Gemini & Local Ollama dropdown options + offline schema-aware fallback)
+- `sql_agent.py` — Antigravity-style multi-turn conversational SQL Agent (OpenAI default, with Gemini & Local Ollama dropdown options + offline schema-aware fallback, plus `extract_task_intent()` & `draft_executive_summary()`)
+- `config_modules/` — Configurable `business_rules.py` and authorized `recipients.py` (zero invented emails)
+- `models/` — Pydantic v2 contracts (`task_models.py`, `result_models.py`) for stage handoffs & checkpoints
+- `pipeline/` — Deterministic orchestrator (`workflow_runner.py`), 5 modular stages (`stage_import.py`, `stage_processing.py`, `stage_analytics.py`, `stage_reporting.py`, `stage_communication.py`), and Streamlit panel (`ui_panel.py`)
+- `reporting/excel_templates.py` — 9–11 sheet Consolidated UPPCL, DISCOM-wise & Division-wise Excel workbook builders (Indian formatting, AutoFilter, totals, XML sanitization)
+- `communication/email_service.py` — Authorized SMTP transport enforcing human approval gate & attachment size caps
+- `utils/workflow_logger.py` — Rotating `.log` + `.jsonl` audit logger and atomic checkpoint persistence
 - `portal.py` — Streamlit enterprise UI with Rule #15 source & 3-option Parquet gates, Conversational SQL Agent chat box, editable Draft SQL, Saved Queries, Value Peek, Result Table/Chart/Export, Data Quality Audit & MoM Comparison tabs
 - `master_analysis_standalone.py` — Self-contained, portable Windows CMD script synchronized with all portal rules & features
 - `tests/test_master_analysis.py` — Automated pytest validation suite

@@ -1405,6 +1405,10 @@ def main() -> int:
     parser.add_argument("--save-preset", default="", help="Save current NL/pivot query under this preset name")
     parser.add_argument("--audit", action="store_true", help="Run Data Quality & Completeness Audit and export CSV")
     parser.add_argument("--compare-input", default="", help="Optional previous-period folder for Month-over-Month comparison")
+    parser.add_argument("--workflow", default="", help="Option A 5-stage billing workflow task (e.g. 'Prepare November 2026 Billing Performance Report for all DISCOMs')")
+    parser.add_argument("--resume", default="", help="Resume a saved 5-stage workflow checkpoint by task_id")
+    parser.add_argument("--approve-send", action="store_true", help="Explicitly approve sending the drafted email in --workflow / --resume mode")
+    parser.add_argument("--approved-by", default="", help="Approver name/designation recorded when --approve-send is set")
     parser.add_argument("--no-nl", action="store_true", help="Skip interactive natural language prompt")
     parser.add_argument("--split-csv", action="store_true", help="Also export separate consumer-wise CSV per summary group")
     parser.add_argument("--format", default="csv", choices=["auto", "xlsx", "csv", "csv.gz"], help="Detail list export format (default: consumer-wise csv)")
@@ -1550,6 +1554,57 @@ def main() -> int:
                 return 0
         files = [pq_rep["src_to_pq"][f] for f in files if f in pq_rep["src_to_pq"]]
     print(f"[AUDIT] Processing mode: {parquet_mode} | Active files: {format_in(len(files))} | Free disk: {format_in(pq_rep['free_bytes'] / (1024**3), 1)} GiB")
+
+    # Option A: 5-Stage Monthly Billing Performance Workflow (--workflow / --resume)
+    if args.workflow.strip() or args.resume.strip():
+        con.close()
+        try:
+            from models.task_models import TaskRequest
+            from pipeline.workflow_runner import resume_billing_workflow, run_billing_workflow
+
+            if args.resume.strip():
+                _cp, final_res = resume_billing_workflow(
+                    args.resume.strip(),
+                    output_dir=str(out_dir),
+                    overrides={
+                        "source_dir": selected_input,
+                        "prev_source_dir": args.compare_input.strip(),
+                        "mapping_path": selected_mapping,
+                        "use_mapping": bool(selected_mapping),
+                        "parquet_mode": parquet_mode,
+                        "approve_send_email": bool(args.approve_send),
+                        "approved_by": args.approved_by.strip(),
+                        "case_insensitive": bool(args.case_insensitive),
+                    },
+                )
+            else:
+                req = TaskRequest(
+                    prompt=args.workflow.strip(),
+                    source_dir=selected_input,
+                    prev_source_dir=args.compare_input.strip(),
+                    mapping_path=selected_mapping,
+                    use_mapping=bool(selected_mapping),
+                    parquet_mode=parquet_mode,
+                    output_dir=str(out_dir),
+                    discoms=discoms,
+                    approve_send_email=bool(args.approve_send),
+                    approved_by=args.approved_by.strip(),
+                    case_insensitive=bool(args.case_insensitive),
+                )
+                _cp, final_res = run_billing_workflow(req)
+            print(f"[WORKFLOW] {final_res.summary_message}")
+            print(f"[WORKFLOW] Log: {final_res.log_file_path}")
+            print(f"[WORKFLOW] Checkpoint: {final_res.checkpoint_path}")
+            for chk_k, chk_v in final_res.verification_checks.items():
+                print(f"  - {chk_k}: {'OK' if chk_v else 'FAIL'}")
+            return 0 if final_res.overall_status.value in {"Completed", "Requires Approval"} else 1
+        except ImportError:
+            print(
+                "[ERROR] Full 5-stage --workflow/--resume mode requires the repository's `pipeline/` and `models/` packages. "
+                "When running standalone solo without those folders, use standard --ask / --audit / --compare-input flags.",
+                file=sys.stderr,
+            )
+            return 1
 
     mapped = register_mapping(con, selected_mapping) if selected_mapping else 0
     if not selected_mapping:

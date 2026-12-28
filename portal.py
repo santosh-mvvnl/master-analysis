@@ -1061,16 +1061,23 @@ with st.sidebar:
     ACTIVE_CONFIG = dc_replace(CONFIG, case_insensitive_filters=bool(opt_case_ins))
 
     st.markdown("---")
-    with st.expander("SQL Agent Brain", expanded=not bool(CONFIG.gemini_api_key or st.session_state.get("ai_api_key_in"))):
+    _cur_prov = st.session_state.get("ai_provider_sel", CONFIG.nl_llm_provider)
+    _brain_ready = (
+        _cur_prov == "ollama"
+        or (_cur_prov == "gemini" and bool(CONFIG.gemini_api_key or st.session_state.get("ai_api_key_in")))
+        or (_cur_prov == "openai_compatible" and bool(CONFIG.nl_llm_api_key or st.session_state.get("ai_oai_key_in")))
+    )
+    with st.expander("SQL Agent Brain", expanded=not _brain_ready):
         _brain_ids = [b[0] for b in BRAIN_OPTIONS]
-        _default_idx = _brain_ids.index(CONFIG.nl_llm_provider) if CONFIG.nl_llm_provider in _brain_ids else 0
+        _cfg_prov = "openai_compatible" if CONFIG.nl_llm_provider == "openai" else CONFIG.nl_llm_provider
+        _default_idx = _brain_ids.index(_cfg_prov) if _cfg_prov in _brain_ids else 0
         ai_provider = st.selectbox(
             "Select AI Brain:",
             options=_brain_ids,
             index=_default_idx,
             format_func=lambda k: BRAIN_LABEL_MAP.get(k, k),
             key="ai_provider_sel",
-            help="Google Gemini (GEMINI_API_KEY) is the default. Only schema column names, period label, and small non-PII format samples are sent — never consumer identities.",
+            help="OpenAI (OPENAI_API_KEY / NL_LLM_API_KEY) is the default; switch to Google Gemini or Local Ollama anytime. Only schema column names, period label, and small non-PII format samples are sent — never consumer identities.",
         )
         ai_api_key = ""
         ai_base_url = ""
@@ -1088,10 +1095,10 @@ with st.sidebar:
             ai_model = st.text_input("Ollama Model:", value=CONFIG.ollama_model, key="ai_ollama_model_in")
         else:
             ai_api_key = st.text_input(
-                "NL_LLM_API_KEY:",
+                "OPENAI_API_KEY / NL_LLM_API_KEY:",
                 type="password",
                 key="ai_oai_key_in",
-                placeholder="Uses NL_LLM_API_KEY env var if blank",
+                placeholder="Uses OPENAI_API_KEY or NL_LLM_API_KEY env var if blank",
             )
             ai_base_url = st.text_input("Base URL:", value=CONFIG.nl_llm_base_url, key="ai_base_url_in")
             ai_model = st.text_input("Model:", value=CONFIG.nl_llm_model, key="ai_model_in")

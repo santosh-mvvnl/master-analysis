@@ -972,7 +972,7 @@ def test_sql_agent_multi_turn_conversation_and_clarifications():
 
 
 def test_sql_agent_billed_flag_prompt_brains_and_pii_safe_sampler(sample_env):
-    """Covers exact BILLED_Flag prompt, Gemini default brain, period pattern, PII-safe format sampling, and standalone sync."""
+    """Covers exact BILLED_Flag prompt, OpenAI default brain, period pattern, PII-safe format sampling, and standalone sync."""
     from config import CONFIG
     from sql_agent import (
         BRAIN_OPTIONS,
@@ -985,11 +985,15 @@ def test_sql_agent_billed_flag_prompt_brains_and_pii_safe_sampler(sample_env):
     )
     import master_analysis_standalone as mas
 
-    # Default brain is Google Gemini (GEMINI_API_KEY) with all 3 options present
-    assert [b[0] for b in BRAIN_OPTIONS] == ["gemini", "ollama", "openai_compatible"]
-    assert CONFIG.nl_llm_provider == "gemini"
+    # Default brain is OpenAI (OPENAI_API_KEY / NL_LLM_API_KEY) with Gemini and Ollama selectable
+    assert [b[0] for b in BRAIN_OPTIONS] == ["openai_compatible", "gemini", "ollama"]
+    assert CONFIG.nl_llm_provider == "openai_compatible"
+    pid_oai, _live_oai, badge_oai = resolve_brain_status(CONFIG, runtime_provider="openai", runtime_api_key="")
+    assert pid_oai == "openai_compatible" and "OpenAI" in badge_oai
     pid, _live, badge = resolve_brain_status(CONFIG, runtime_provider="gemini", runtime_api_key="")
     assert pid == "gemini" and "Gemini" in badge
+    pid_ol, live_ol, badge_ol = resolve_brain_status(CONFIG, runtime_provider="ollama")
+    assert pid_ol == "ollama" and live_ol is True and "Ollama" in badge_ol
 
     # Period token derivation
     assert derive_period_pattern("November 2026") == "NOV-2026"

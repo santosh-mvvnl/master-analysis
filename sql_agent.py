@@ -1,10 +1,10 @@
 r"""
 Conversational Multi-Turn SQL Agent (Antigravity-style Chat -> Draft DuckDB SQL).
 
-Supports 3 selectable LLM brains (default: **Google Gemini / `GEMINI_API_KEY`**):
-  1. `gemini`:            Google Gemini (`GEMINI_API_KEY` — closest to Antigravity)
-  2. `ollama`:            Local Ollama (`http://localhost:11434/v1` — 100% free & offline)
-  3. `openai_compatible`: OpenAI / Groq / OpenRouter (`NL_LLM_API_KEY` + `NL_LLM_BASE_URL`)
+Supports 3 selectable LLM brains (default: **OpenAI / `OPENAI_API_KEY` or `NL_LLM_API_KEY`**):
+  1. `openai_compatible`: OpenAI / Groq / OpenRouter (`OPENAI_API_KEY` / `NL_LLM_API_KEY` + `NL_LLM_BASE_URL`)
+  2. `gemini`:            Google Gemini (`GEMINI_API_KEY`)
+  3. `ollama`:            Local Ollama (`http://localhost:11434/v1` — 100% free & offline)
 
 Gracefully falls back to a schema-aware offline conversational agent when no API key
 or Ollama server is reachable — and clearly reports which brain answered.
@@ -45,11 +45,11 @@ from nl_query_builder import (
 
 logger = logging.getLogger(__name__)
 
-# UI dropdown order (Gemini default)
+# UI dropdown order (OpenAI default, with Gemini and Ollama selectable)
 BRAIN_OPTIONS: List[Tuple[str, str]] = [
-    ("gemini", "Google Gemini (GEMINI_API_KEY — Default)"),
+    ("openai_compatible", "OpenAI / Compatible (OPENAI_API_KEY — Default)"),
+    ("gemini", "Google Gemini (GEMINI_API_KEY)"),
     ("ollama", "Local Ollama (Free & Offline)"),
-    ("openai_compatible", "OpenAI / Groq / OpenRouter (NL_LLM_API_KEY)"),
 ]
 BRAIN_LABEL_MAP: Dict[str, str] = dict(BRAIN_OPTIONS)
 
@@ -266,7 +266,13 @@ def resolve_brain_status(
     runtime_model: str = "",
 ) -> Tuple[str, bool, str]:
     """Returns `(provider_id, is_live_ready, display_badge_label)`."""
-    prov = (runtime_provider or config.nl_llm_provider or "gemini").lower().strip()
+    prov = (runtime_provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    if prov == "openai":
+        prov = "openai_compatible"
+    if prov == "openai_compatible":
+        key = runtime_api_key.strip() or config.nl_llm_api_key
+        mdl = runtime_model.strip() or config.nl_llm_model
+        return ("openai_compatible", bool(key), f"Live OpenAI ({mdl})" if key else "OpenAI API key missing — Offline Fallback")
     if prov == "gemini":
         key = runtime_api_key.strip() or config.gemini_api_key
         mdl = runtime_model.strip() or config.gemini_model
@@ -274,10 +280,6 @@ def resolve_brain_status(
     if prov == "ollama":
         mdl = runtime_model.strip() or config.ollama_model
         return ("ollama", True, f"Local Ollama ({mdl})")
-    if prov == "openai_compatible":
-        key = runtime_api_key.strip() or config.nl_llm_api_key
-        mdl = runtime_model.strip() or config.nl_llm_model
-        return ("openai_compatible", bool(key), f"OpenAI-Compat ({mdl})" if key else "API key missing — Offline Fallback")
     return ("offline", False, "Offline Schema-Aware Agent")
 
 
@@ -289,7 +291,9 @@ def test_llm_connection(
     config: AppConfig = CONFIG,
 ) -> Tuple[bool, str]:
     """Quick connectivity ping for the sidebar 'Test Connection' button."""
-    prov = (provider or config.nl_llm_provider or "gemini").lower().strip()
+    prov = (provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    if prov == "openai":
+        prov = "openai_compatible"
     ping_msgs = [{"role": "user", "content": 'Respond with JSON: {"reply":"ok","sql":"","ready_to_run":false}'}]
     sys_txt = 'Return strictly JSON: {"reply":"ok","sql":"","ready_to_run":false}.'
     try:
@@ -310,7 +314,7 @@ def test_llm_connection(
             url = base_url.strip() or config.nl_llm_base_url
             mdl = model.strip() or config.nl_llm_model
             if not key and "localhost" not in url and "127.0.0.1" not in url:
-                return False, "Enter an NL_LLM_API_KEY first."
+                return False, "Enter an OPENAI_API_KEY / NL_LLM_API_KEY first."
             res = _call_openai_compat(ping_msgs, sys_txt, key, url, mdl)
             return (True, f"Connected to `{mdl}` at `{url}`.") if res else (False, "Endpoint responded with unexpected format.")
         return False, f"Unknown provider: {prov}"
@@ -329,7 +333,9 @@ def _try_llm_turn(
     runtime_base_url: str = "",
     runtime_model: str = "",
 ) -> Tuple[Optional[AgentTurnResult], str]:
-    prov = (runtime_provider or config.nl_llm_provider or "gemini").lower().strip()
+    prov = (runtime_provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    if prov == "openai":
+        prov = "openai_compatible"
     sys_txt = _llm_system_prompt(available_fields, period_label=period_label, column_samples=column_samples)
 
     try:
@@ -351,7 +357,7 @@ def _try_llm_turn(
             key = runtime_api_key.strip() or config.nl_llm_api_key
             url = runtime_base_url.strip() or config.nl_llm_base_url
             if not key and "localhost" not in url and "127.0.0.1" not in url:
-                return None, "No `NL_LLM_API_KEY` set (open sidebar **SQL Agent Brain** to paste your key)."
+                return None, "No `OPENAI_API_KEY` / `NL_LLM_API_KEY` set (open sidebar **SQL Agent Brain** to paste your key)."
             mdl = runtime_model.strip() or config.nl_llm_model
             parsed_obj = _call_openai_compat(state.messages, sys_txt, key, url, mdl)
             used = f"llm:openai_compatible:{mdl}"
@@ -676,7 +682,7 @@ def run_agent_turn(
     runtime_base_url: str = "",
     runtime_model: str = "",
 ) -> AgentTurnResult:
-    """Processes one user message using the selected LLM brain (Gemini default) or smart offline fallback."""
+    """Processes one user message using the selected LLM brain (OpenAI default) or smart offline fallback."""
     msg = str(user_message or "").strip()
     if not msg:
         return AgentTurnResult(
@@ -717,7 +723,7 @@ def run_agent_turn(
         state.messages.append({"role": "assistant", "content": reply})
         return AgentTurnResult(reply=reply, draft_sql="", spec=NLQuerySpec(raw_prompt=""), provider_used="offline-agent")
 
-    # 1. Try selected live LLM brain (default: Gemini)
+    # 1. Try selected live LLM brain (default: OpenAI)
     llm_res, fallback_note = _try_llm_turn(
         state=state,
         available_fields=available_fields,

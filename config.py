@@ -389,8 +389,8 @@ class AppConfig:
     )
     # Optional opt-in LLM settings for Conversational SQL Agent (zero raw PII sent; schema + small format samples only)
     nl_llm_provider: str = field(
-        default_factory=lambda: _env_str("NL_LLM_PROVIDER", "openai_compatible")
-    )  # openai_compatible | gemini | ollama
+        default_factory=lambda: _env_str("NL_LLM_PROVIDER", "gemini")
+    )  # gemini | openai_compatible | ollama
     gemini_api_key: str = field(default_factory=lambda: _env_str("GEMINI_API_KEY", ""))
     gemini_model: str = field(default_factory=lambda: _env_str("GEMINI_MODEL", "gemini-2.0-flash"))
     ollama_base_url: str = field(

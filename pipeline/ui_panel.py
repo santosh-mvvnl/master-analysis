@@ -57,7 +57,7 @@ def render_billing_workflow_panel(
     ):
         st.caption(
             "Uses your active Rule #15 folder, mapping workbook, Parquet mode, and selected AI Brain "
-            "(OpenAI default, Gemini / Ollama selectable) to execute verified DuckDB KPIs, multi-sheet "
+            "(Gemini default, OpenAI / Ollama selectable) to execute verified DuckDB KPIs, multi-sheet "
             "Excel reports, and human-approved email drafts."
         )
 

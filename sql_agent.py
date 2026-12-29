@@ -1,9 +1,9 @@
 r"""
 Conversational Multi-Turn SQL Agent (Antigravity-style Chat -> Draft DuckDB SQL).
 
-Supports 3 selectable LLM brains (default: **OpenAI / `OPENAI_API_KEY` or `NL_LLM_API_KEY`**):
-  1. `openai_compatible`: OpenAI / Groq / OpenRouter (`OPENAI_API_KEY` / `NL_LLM_API_KEY` + `NL_LLM_BASE_URL`)
-  2. `gemini`:            Google Gemini (`GEMINI_API_KEY`)
+Supports 3 selectable LLM brains (default: **Google Gemini / `GEMINI_API_KEY`**):
+  1. `gemini`:            Google Gemini (`GEMINI_API_KEY` — Default)
+  2. `openai_compatible`: OpenAI / Groq / OpenRouter (`OPENAI_API_KEY` / `NL_LLM_API_KEY` + `NL_LLM_BASE_URL`)
   3. `ollama`:            Local Ollama (`http://localhost:11434/v1` — 100% free & offline)
 
 Gracefully falls back to a schema-aware offline conversational agent when no API key
@@ -45,10 +45,10 @@ from nl_query_builder import (
 
 logger = logging.getLogger(__name__)
 
-# UI dropdown order (OpenAI default, with Gemini and Ollama selectable)
+# UI dropdown order (Gemini default, with OpenAI and Ollama selectable)
 BRAIN_OPTIONS: List[Tuple[str, str]] = [
-    ("openai_compatible", "OpenAI / Compatible (OPENAI_API_KEY — Default)"),
-    ("gemini", "Google Gemini (GEMINI_API_KEY)"),
+    ("gemini", "Google Gemini (GEMINI_API_KEY — Default)"),
+    ("openai_compatible", "OpenAI / Compatible (OPENAI_API_KEY)"),
     ("ollama", "Local Ollama (Free & Offline)"),
 ]
 BRAIN_LABEL_MAP: Dict[str, str] = dict(BRAIN_OPTIONS)
@@ -266,7 +266,7 @@ def resolve_brain_status(
     runtime_model: str = "",
 ) -> Tuple[str, bool, str]:
     """Returns `(provider_id, is_live_ready, display_badge_label)`."""
-    prov = (runtime_provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    prov = (runtime_provider or config.nl_llm_provider or "gemini").lower().strip()
     if prov == "openai":
         prov = "openai_compatible"
     if prov == "openai_compatible":
@@ -291,7 +291,7 @@ def test_llm_connection(
     config: AppConfig = CONFIG,
 ) -> Tuple[bool, str]:
     """Quick connectivity ping for the sidebar 'Test Connection' button."""
-    prov = (provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    prov = (provider or config.nl_llm_provider or "gemini").lower().strip()
     if prov == "openai":
         prov = "openai_compatible"
     ping_msgs = [{"role": "user", "content": 'Respond with JSON: {"reply":"ok","sql":"","ready_to_run":false}'}]
@@ -333,7 +333,7 @@ def _try_llm_turn(
     runtime_base_url: str = "",
     runtime_model: str = "",
 ) -> Tuple[Optional[AgentTurnResult], str]:
-    prov = (runtime_provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    prov = (runtime_provider or config.nl_llm_provider or "gemini").lower().strip()
     if prov == "openai":
         prov = "openai_compatible"
     sys_txt = _llm_system_prompt(available_fields, period_label=period_label, column_samples=column_samples)
@@ -895,7 +895,7 @@ def run_agent_turn(
     runtime_base_url: str = "",
     runtime_model: str = "",
 ) -> AgentTurnResult:
-    """Processes one user message using the selected LLM brain (OpenAI default) or smart offline fallback."""
+    """Processes one user message using the selected LLM brain (Gemini default) or smart offline fallback."""
     msg = str(user_message or "").strip()
     if not msg:
         return AgentTurnResult(
@@ -936,7 +936,7 @@ def run_agent_turn(
         state.messages.append({"role": "assistant", "content": reply})
         return AgentTurnResult(reply=reply, draft_sql="", spec=NLQuerySpec(raw_prompt=""), provider_used="offline-agent")
 
-    # 1. Try selected live LLM brain (default: OpenAI)
+    # 1. Try selected live LLM brain (default: Gemini)
     llm_res, fallback_note = _try_llm_turn(
         state=state,
         available_fields=available_fields,
@@ -1077,8 +1077,8 @@ def _call_active_brain_json(
     runtime_base_url: str = "",
     runtime_model: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Single guarded entry point invoking OpenAI (default), Gemini, or Ollama with zero PII."""
-    prov = (runtime_provider or config.nl_llm_provider or "openai_compatible").lower().strip()
+    """Single guarded entry point invoking Gemini (default), OpenAI, or Ollama with zero PII."""
+    prov = (runtime_provider or config.nl_llm_provider or "gemini").lower().strip()
     if prov == "openai":
         prov = "openai_compatible"
     msgs = [{"role": "user", "content": user_text}]

@@ -1079,7 +1079,7 @@ with st.sidebar:
             index=_default_idx,
             format_func=lambda k: BRAIN_LABEL_MAP.get(k, k),
             key="ai_provider_sel",
-            help="OpenAI (OPENAI_API_KEY / NL_LLM_API_KEY) is the default; switch to Google Gemini or Local Ollama anytime. Only schema column names, period label, and small non-PII format samples are sent — never consumer identities.",
+            help="Google Gemini (GEMINI_API_KEY) is the default; switch to OpenAI or Local Ollama anytime. Only schema column names, period label, and small non-PII format samples are sent — never consumer identities.",
         )
         ai_api_key = ""
         ai_base_url = ""

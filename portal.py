@@ -1091,7 +1091,12 @@ with st.sidebar:
                 key="ai_api_key_in",
                 placeholder="Uses GEMINI_API_KEY env var if blank",
             )
-            ai_model = st.text_input("Gemini Model:", value=CONFIG.gemini_model, key="ai_gem_model_in")
+            ai_model = st.text_input(
+                "Gemini Model:",
+                value=CONFIG.gemini_model,
+                key="ai_gem_model_in",
+                help="Defaults to Google's rolling `gemini-flash-latest` alias (auto-falls back to `gemini-flash-lite-latest` on HTTP 429/404). Keep billing disabled on your AI Studio project for zero-cost Free Tier usage.",
+            )
         elif ai_provider == "ollama":
             ai_base_url = st.text_input("Ollama Base URL:", value=CONFIG.ollama_base_url, key="ai_ollama_url_in")
             ai_model = st.text_input("Ollama Model:", value=CONFIG.ollama_model, key="ai_ollama_model_in")

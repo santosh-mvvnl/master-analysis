@@ -206,6 +206,16 @@ def _llm_system_prompt(
     )
 
 
+def _gemini_model_candidates(primary_model: str, config: AppConfig = CONFIG) -> List[str]:
+    """Builds deduplicated fallback order starting with `primary_model` (default: `gemini-flash-latest`)."""
+    cands: List[str] = []
+    for mdl in (primary_model, config.gemini_model, *config.gemini_fallback_models):
+        m = str(mdl or "").strip()
+        if m and m not in cands:
+            cands.append(m)
+    return cands or ["gemini-flash-latest"]
+
+
 def _call_gemini(
     messages: Sequence[Dict[str, str]],
     system_text: str,
@@ -233,6 +243,39 @@ def _call_gemini(
     parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
     text = "".join(str(p.get("text", "")) for p in parts)
     return _extract_json_block(text)
+
+
+def _call_gemini_with_fallback(
+    messages: Sequence[Dict[str, str]],
+    system_text: str,
+    api_key: str,
+    primary_model: str,
+    config: AppConfig = CONFIG,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Calls Gemini starting with `primary_model` (`gemini-flash-latest` by default).
+    On HTTP 404 (deprecated/missing model) or 429 (free-tier rate limit), retries
+    with configured free-tier fallback aliases before raising the last error.
+    """
+    candidates = _gemini_model_candidates(primary_model, config=config)
+    last_exc: Optional[Exception] = None
+    for idx, mdl in enumerate(candidates):
+        try:
+            res = _call_gemini(messages, system_text, api_key, mdl)
+            if res is not None:
+                return res, mdl
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (404, 429, 503) and idx + 1 < len(candidates):
+                logger.warning("Gemini model '%s' returned HTTP %s; trying fallback '%s'.", mdl, exc.code, candidates[idx + 1])
+                continue
+            raise
+        except Exception as exc:
+            last_exc = exc
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return None, candidates[0]
 
 
 def _call_openai_compat(
@@ -302,8 +345,8 @@ def test_llm_connection(
             if not key:
                 return False, "Enter a GEMINI_API_KEY first (or set the GEMINI_API_KEY environment variable)."
             mdl = model.strip() or config.gemini_model
-            res = _call_gemini(ping_msgs, sys_txt, key, mdl)
-            return (True, f"Connected to Google Gemini (`{mdl}`).") if res else (False, "Gemini responded with unexpected format.")
+            res, used_mdl = _call_gemini_with_fallback(ping_msgs, sys_txt, key, mdl, config=config)
+            return (True, f"Connected to Google Gemini (`{used_mdl}`).") if res else (False, "Gemini responded with unexpected format.")
         if prov == "ollama":
             url = base_url.strip() or config.ollama_base_url
             mdl = model.strip() or config.ollama_model
@@ -346,8 +389,8 @@ def _try_llm_turn(
             if not key:
                 return None, "No `GEMINI_API_KEY` set (open sidebar **SQL Agent Brain** to paste your key)."
             mdl = runtime_model.strip() or config.gemini_model
-            parsed_obj = _call_gemini(state.messages, sys_txt, key, mdl)
-            used = f"llm:gemini:{mdl}"
+            parsed_obj, used_mdl = _call_gemini_with_fallback(state.messages, sys_txt, key, mdl, config=config)
+            used = f"llm:gemini:{used_mdl}"
         elif prov == "ollama":
             url = runtime_base_url.strip() or config.ollama_base_url
             mdl = runtime_model.strip() or config.ollama_model
@@ -1095,7 +1138,8 @@ def _call_active_brain_json(
             if not key:
                 return None, "offline"
             mdl = runtime_model.strip() or config.gemini_model
-            return _call_gemini(msgs, system_text, key, mdl), f"llm:gemini:{mdl}"
+            parsed_obj, used_mdl = _call_gemini_with_fallback(msgs, system_text, key, mdl, config=config)
+            return parsed_obj, f"llm:gemini:{used_mdl}"
         if prov == "ollama":
             url = runtime_base_url.strip() or config.ollama_base_url
             mdl = runtime_model.strip() or config.ollama_model

@@ -392,7 +392,15 @@ class AppConfig:
         default_factory=lambda: _env_str("NL_LLM_PROVIDER", "gemini")
     )  # gemini | openai_compatible | ollama
     gemini_api_key: str = field(default_factory=lambda: _env_str("GEMINI_API_KEY", ""))
-    gemini_model: str = field(default_factory=lambda: _env_str("GEMINI_MODEL", "gemini-2.0-flash"))
+    # Rolling Google AI Studio alias that tracks the latest free-tier Flash model automatically
+    gemini_model: str = field(default_factory=lambda: _env_str("GEMINI_MODEL", "gemini-flash-latest"))
+    gemini_fallback_models: Tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            m.strip()
+            for m in _env_str("GEMINI_FALLBACK_MODELS", "gemini-flash-lite-latest,gemini-3.8-flash").split(",")
+            if m.strip()
+        )
+    )
     ollama_base_url: str = field(
         default_factory=lambda: _env_str("OLLAMA_BASE_URL", "http://localhost:11434/v1")
     )

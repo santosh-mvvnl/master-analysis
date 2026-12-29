@@ -988,6 +988,8 @@ def test_sql_agent_billed_flag_prompt_brains_and_pii_safe_sampler(sample_env):
     # Default brain is Google Gemini (GEMINI_API_KEY) with OpenAI and Ollama selectable
     assert [b[0] for b in BRAIN_OPTIONS] == ["gemini", "openai_compatible", "ollama"]
     assert CONFIG.nl_llm_provider == "gemini"
+    assert CONFIG.gemini_model == "gemini-flash-latest"
+    assert "gemini-flash-lite-latest" in CONFIG.gemini_fallback_models
     pid_oai, _live_oai, badge_oai = resolve_brain_status(CONFIG, runtime_provider="openai", runtime_api_key="")
     assert pid_oai == "openai_compatible" and "OpenAI" in badge_oai
     pid, _live, badge = resolve_brain_status(CONFIG, runtime_provider="gemini", runtime_api_key="")
@@ -1095,3 +1097,25 @@ def test_sql_agent_custom_load_range_bucket_and_compound_refinement():
         "75KW&above": 1,
         "-": 2,
     }
+
+
+def test_gemini_latest_alias_and_free_tier_fallback(monkeypatch):
+    """Verifies `gemini-flash-latest` auto-falls back to `gemini-flash-lite-latest` on HTTP 429/404."""
+    import urllib.error
+    import sql_agent
+
+    called = []
+
+    def _fake_call(msgs, sys_txt, api_key, model):
+        called.append(model)
+        if model == "gemini-flash-latest":
+            raise urllib.error.HTTPError("https://example.com", 429, "Quota exceeded", {}, None)
+        return {"reply": "ok", "sql": "", "ready_to_run": False}
+
+    monkeypatch.setattr(sql_agent, "_call_gemini", _fake_call)
+    res, used_mdl = sql_agent._call_gemini_with_fallback(
+        [{"role": "user", "content": "hi"}], "sys", "dummy-key", "gemini-flash-latest"
+    )
+    assert res == {"reply": "ok", "sql": "", "ready_to_run": False}
+    assert used_mdl == "gemini-flash-lite-latest"
+    assert called == ["gemini-flash-latest", "gemini-flash-lite-latest"]

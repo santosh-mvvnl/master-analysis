@@ -601,6 +601,32 @@ def _build_where_clause(
     return "\nWHERE " + " AND ".join(clauses), params
 
 
+def format_filter_chip(flt: Dict[str, Any]) -> Tuple[str, str]:
+    """Safely formats any filter dict (list/tuple/set, float/int, str, or None) into `(label, display_value)`."""
+    field = str(flt.get("field", ""))
+    op = str(flt.get("op", "IN")).upper().strip()
+    val = flt.get("value")
+
+    if op in {"IS NULL", "IS NOT NULL"}:
+        return field, op
+
+    if isinstance(val, (list, tuple, set)):
+        items = [str(x) for x in val]
+        disp = ", ".join(items) if items else "(None)"
+        label = f"{field} {op}:" if op not in {"IN", "="} else f"{field}:"
+        return label, disp
+
+    if val is None:
+        return f"{field} {op}:" if op else f"{field}:", "(None)"
+
+    if isinstance(val, float) and not isinstance(val, bool):
+        disp = f"{val:g}"
+    else:
+        disp = str(val)
+    label = f"{field} {op}" if op in {">=", "<=", ">", "<", "!=", "=", "LIKE", "ILIKE"} else f"{field}:"
+    return label, disp
+
+
 def _needs_admin_join(fields: Sequence[str], filters: Optional[Sequence[Dict[str, Any]]]) -> bool:
     used = {str(f).upper() for f in fields if f}
     if filters:

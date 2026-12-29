@@ -83,6 +83,7 @@ from duckdb_pivot_engine import (
     export_query_to_csv_native,
     export_query_to_excel_streaming,
     filter_nonempty_files,
+    format_filter_chip,
     format_in,
     format_metric_value,
     get_active_duckdb_settings,
@@ -1718,10 +1719,10 @@ if "latest_pivot_df" in st.session_state and "latest_snapshot" in st.session_sta
 
     with tab_table:
         if snap_filters or snap_custom_pred:
-            parts = [
-                f"<b>{html.escape(f['field'])}:</b> {html.escape(', '.join(str(x) for x in f['value']) or '(None)')}"
-                for f in snap_filters
-            ]
+            parts = []
+            for f in snap_filters:
+                f_lbl, f_disp = format_filter_chip(f)
+                parts.append(f"<b>{html.escape(f_lbl)}</b> {html.escape(f_disp)}")
             if snap_custom_pred:
                 parts.append(f"<b>Custom:</b> <code>{html.escape(snap_custom_pred)}</code>")
             render_html(

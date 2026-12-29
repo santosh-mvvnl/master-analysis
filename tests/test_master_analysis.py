@@ -1032,3 +1032,19 @@ def test_sql_agent_billed_flag_prompt_brains_and_pii_safe_sampler(sample_env):
     # Error self-repair runs cleanly without crashing
     rep = repair_sql_after_error(st, res.draft_sql, "Binder Error: bad col", avail, period_label="November 2026", runtime_provider="offline")
     assert isinstance(rep.reply, str) and len(rep.reply) > 0
+
+
+def test_format_filter_chip_handles_scalar_float_and_all_types():
+    """Regression test: numeric float/int/str/None filter values must never crash with TypeError: 'float' object is not iterable."""
+    from duckdb_pivot_engine import format_filter_chip
+
+    assert format_filter_chip({"field": "LOAD_KW", "op": ">=", "value": 5.0}) == ("LOAD_KW >=", "5")
+    assert format_filter_chip({"field": "LOAD_KW", "op": "<", "value": 7.5}) == ("LOAD_KW <", "7.5")
+    assert format_filter_chip({"field": "TOTAL_OUTSTANDING", "op": ">", "value": 10000}) == ("TOTAL_OUTSTANDING >", "10000")
+    assert format_filter_chip({"field": "DISCOM", "op": "=", "value": "MVVNL"}) == ("DISCOM =", "MVVNL")
+    assert format_filter_chip({"field": "DISCOM", "op": "IN", "value": ["MVVNL", "KESCO"]}) == ("DISCOM:", "MVVNL, KESCO")
+    assert format_filter_chip({"field": "DISCOM", "op": "IN", "value": []}) == ("DISCOM:", "(None)")
+    assert format_filter_chip({"field": "LAST_BILL_DATE", "op": "IS NULL", "value": None}) == ("LAST_BILL_DATE", "IS NULL")
+    assert format_filter_chip({"field": "OPR_FLG", "op": "IS NOT NULL", "value": None}) == ("OPR_FLG", "IS NOT NULL")
+    assert format_filter_chip({"field": "REMARK", "op": "LIKE", "value": "OK"}) == ("REMARK LIKE", "OK")
+    assert format_filter_chip({"field": "DIV_CODE", "op": "=", "value": None}) == ("DIV_CODE =:", "(None)")

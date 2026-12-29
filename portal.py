@@ -1370,7 +1370,7 @@ def _execute_final_sql(final_sql_raw: str) -> None:
                 and bool(parsed_spec.value_fields)
                 and not parsed_spec.custom_predicate
                 and not parsed_spec.limit
-                and not re.search(r"\b(HAVING|UNION|JOIN|WITH)\b", clean_sql, re.IGNORECASE)
+                and not re.search(r"\b(HAVING|UNION|JOIN|WITH|CASE\s+WHEN)\b", clean_sql, re.IGNORECASE)
                 and active_parquet_mode == MODE_NONE
             )
             if can_use_batched:

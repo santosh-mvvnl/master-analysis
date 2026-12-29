@@ -1048,3 +1048,50 @@ def test_format_filter_chip_handles_scalar_float_and_all_types():
     assert format_filter_chip({"field": "OPR_FLG", "op": "IS NOT NULL", "value": None}) == ("OPR_FLG", "IS NOT NULL")
     assert format_filter_chip({"field": "REMARK", "op": "LIKE", "value": "OK"}) == ("REMARK LIKE", "OK")
     assert format_filter_chip({"field": "DIV_CODE", "op": "=", "value": None}) == ("DIV_CODE =:", "(None)")
+
+
+def test_sql_agent_custom_load_range_bucket_and_compound_refinement():
+    """Reproduces user's 2-turn prompt switching LOAD->LOAD_KW AND building custom LOAD_RANGE CASE WHEN buckets."""
+    import duckdb
+    import pandas as pd
+    from sql_agent import AgentSessionState, run_agent_turn
+
+    avail = ["DISCOM", "ACCT_ID", "LOAD", "LOAD_UNIT", "LOAD_KW", "OPR_FLG", "SUPPLY_TYPE"]
+    st = AgentSessionState()
+    run_agent_turn(st, "DISCOM wise count of consumers where load >= 5 and OPR_FLG = Y", avail, runtime_provider="offline")
+
+    follow_up = "instead of load use load_kw and make a field with load_range having 0 to 4KW, 5 to 9KW, 10 to 50KW, 51 to 74KW and 75KW&above"
+    res = run_agent_turn(st, follow_up, avail, runtime_provider="offline")
+
+    assert 'AS "LOAD_RANGE"' in res.draft_sql
+    assert '"LOAD_KW"' in res.draft_sql
+    for lbl in ("0 to 4KW", "5 to 9KW", "10 to 50KW", "51 to 74KW", "75KW&above"):
+        assert f"'{lbl}'" in res.draft_sql
+    assert 'GROUP BY "DISCOM", "LOAD_RANGE"' in res.draft_sql
+    # Conflicting LOAD_KW >= 5 filter should be dropped so '0 to 4KW' is visible (and noted in reply)
+    assert "LOAD_KW >= 5" in res.reply
+
+    # Execute generated SQL directly in DuckDB to verify bucket boundaries including decimals, NULL, and negative
+    con = duckdb.connect(":memory:")
+    df = pd.DataFrame([
+        {"DISCOM": "MVVNL", "ACCT_ID": "1", "LOAD": "2", "LOAD_UNIT": "KW", "LOAD_KW": "2", "OPR_FLG": "Y"},
+        {"DISCOM": "MVVNL", "ACCT_ID": "2", "LOAD": "4.5", "LOAD_UNIT": "KW", "LOAD_KW": "4.5", "OPR_FLG": "Y"},
+        {"DISCOM": "MVVNL", "ACCT_ID": "3", "LOAD": "5", "LOAD_UNIT": "KW", "LOAD_KW": "5", "OPR_FLG": "Y"},
+        {"DISCOM": "MVVNL", "ACCT_ID": "4", "LOAD": "10", "LOAD_UNIT": "KW", "LOAD_KW": "10", "OPR_FLG": "Y"},
+        {"DISCOM": "MVVNL", "ACCT_ID": "5", "LOAD": "51", "LOAD_UNIT": "KW", "LOAD_KW": "51", "OPR_FLG": "Y"},
+        {"DISCOM": "MVVNL", "ACCT_ID": "6", "LOAD": "80", "LOAD_UNIT": "KW", "LOAD_KW": "80", "OPR_FLG": "Y"},
+        {"DISCOM": "MVVNL", "ACCT_ID": "7", "LOAD": "", "LOAD_UNIT": "KW", "LOAD_KW": "", "OPR_FLG": "Y"},
+        {"DISCOM": "MVVNL", "ACCT_ID": "8", "LOAD": "-1", "LOAD_UNIT": "KW", "LOAD_KW": "-1", "OPR_FLG": "Y"},
+    ])
+    con.register("master_data", df)
+    out = con.execute(res.draft_sql).df()
+    con.close()
+    got = dict(zip(out["LOAD_RANGE"], out["Count_of_ACCT_ID"]))
+    assert got == {
+        "0 to 4KW": 2,
+        "5 to 9KW": 1,
+        "10 to 50KW": 1,
+        "51 to 74KW": 1,
+        "75KW&above": 1,
+        "-": 2,
+    }

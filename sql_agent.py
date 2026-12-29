@@ -531,6 +531,214 @@ def _format_summary_bullets(spec: NLQuerySpec) -> str:
     return f"**Rows:** {rows} | **Columns:** {cols} | **Values:** {vals} | **Filters:** {flts}{lim}"
 
 
+def _build_offline_range_bucket_sql(
+    user_text: str,
+    base_spec: Optional[NLQuerySpec],
+    available_fields: Sequence[str],
+    config: AppConfig,
+) -> Optional[AgentTurnResult]:
+    """
+    Generalized offline parser for user-defined numeric range bucket requests such as:
+      "instead of load use load_kw and make a field with load_range having
+       0 to 4KW, 5 to 9KW, 10 to 50KW, 51 to 74KW and 75KW&above"
+
+    Builds a safe DuckDB `CASE WHEN ... END AS "<ALIAS>"` SQL query preserving the
+    user's exact bucket labels and mapping NULL / out-of-range values to `'-'` (Rule #4).
+    """
+    m_field = re.search(
+        r"\b(?:make|create|add|insert|define|build)\s+(?:a\s+|an\s+|new\s+)?(?:derived\s+|custom\s+)?(?:field|column|col)\s+(?:named|called|as|with)?\s*([A-Za-z][A-Za-z0-9_]*)\s+(?:having|with|as|ranges?|buckets?|slabs?|of)\s+(.+)$",
+        user_text.strip(),
+        re.IGNORECASE,
+    )
+    if not m_field:
+        return None
+
+    alias_raw = m_field.group(1).strip().upper()
+    buckets_raw = m_field.group(2).strip().rstrip(".")
+
+    # Split bucket items by comma, semicolon, or conjunction "and" (preserving "75KW&above" / "75 and above")
+    norm_split = re.sub(r"\s+\band\b\s+(?=\d)", ", ", buckets_raw, flags=re.IGNORECASE)
+    chunks = [c.strip(" ,;") for c in re.split(r"[,;]+", norm_split) if c.strip(" ,;")]
+
+    parsed_buckets: List[Tuple[str, Optional[float], Optional[float], str]] = []
+    # Each tuple: (kind: 'range'|'above'|'below', low, high, exact_label)
+    range_re = re.compile(
+        r"^\s*(-?\d+(?:\.\d+)?)\s*(?:kw|kva|bhp|rs|inr|units?|kwh|kvah)?\s*(?:to|-|–|—)\s*(-?\d+(?:\.\d+)?)\s*(?:kw|kva|bhp|rs|inr|units?|kwh|kvah)?\s*$",
+        re.IGNORECASE,
+    )
+    above_re = re.compile(
+        r"^\s*(?:>=|>|above|over|more\s+than)?\s*(-?\d+(?:\.\d+)?)\s*(?:kw|kva|bhp|rs|inr|units?|kwh|kvah)?\s*(?:\+|&\s*above|and\s*above|&\s*more|and\s*more|or\s*above|or\s*more|above|upwards?|onwards?)\s*$",
+        re.IGNORECASE,
+    )
+    above_prefix_re = re.compile(
+        r"^\s*(?:>=|>|above|over|more\s+than)\s*(-?\d+(?:\.\d+)?)\s*(?:kw|kva|bhp|rs|inr|units?|kwh|kvah)?\s*$",
+        re.IGNORECASE,
+    )
+    below_re = re.compile(
+        r"^\s*(?:<=|<|below|under|up\s*to|less\s+than)\s*(-?\d+(?:\.\d+)?)\s*(?:kw|kva|bhp|rs|inr|units?|kwh|kvah)?\s*$",
+        re.IGNORECASE,
+    )
+
+    for ch in chunks:
+        mr = range_re.match(ch)
+        if mr:
+            lo, hi = float(mr.group(1)), float(mr.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            parsed_buckets.append(("range", lo, hi, ch))
+            continue
+        ma = above_re.match(ch) or above_prefix_re.match(ch)
+        if ma:
+            parsed_buckets.append(("above", float(ma.group(1)), None, ch))
+            continue
+        mb = below_re.match(ch)
+        if mb:
+            parsed_buckets.append(("below", None, float(mb.group(1)), ch))
+            continue
+
+    if len(parsed_buckets) < 2:
+        return None
+
+    # Determine source numeric column (honors explicit "use load_kw" / prefix match / base filter)
+    low_all = user_text.lower()
+    upper_avail = {c.upper(): c for c in available_fields}
+    src_col = ""
+    if re.search(r"\b(?:use\s+load[_\s]?kw|switch\s+to\s+load[_\s]?kw|converted\s+load|load[_\s]kw)\b", low_all) and "LOAD_KW" in upper_avail:
+        src_col = upper_avail["LOAD_KW"]
+    else:
+        base_stem = re.sub(r"_(RANGE|BUCKET|BAND|SLAB|GROUP|CATEGORY|CLASS)$", "", alias_raw)
+        if base_stem == "LOAD" and "LOAD_KW" in upper_avail and ("load_kw" in low_all or (base_spec and any(f["field"].upper() == "LOAD_KW" for f in base_spec.filters))):
+            src_col = upper_avail["LOAD_KW"]
+        elif base_stem in upper_avail:
+            src_col = upper_avail[base_stem]
+        else:
+            lookup = _build_lookup(available_fields, config.nl_column_synonyms)
+            hits = _find_all_fields_in_order(user_text, lookup)
+            num_hits = [h for h in hits if h.upper() in NUMERIC_COLUMNS or h.upper() in {"LOAD", "LOAD_KW"}]
+            src_col = num_hits[-1] if num_hits else ("LOAD_KW" if "LOAD_KW" in upper_avail else "LOAD")
+
+    col_expr = f"TRY_CAST({quote_ident(src_col)} AS DOUBLE)"
+    when_lines: List[str] = [f"        WHEN {col_expr} IS NULL THEN {escape_sql_literal(config.missing_value_label)}"]
+    # Guard negative values if lowest explicit bound starts at 0
+    lows = [b[1] for b in parsed_buckets if b[1] is not None]
+    if lows and min(lows) >= 0:
+        when_lines.append(f"        WHEN {col_expr} < 0 THEN {escape_sql_literal(config.missing_value_label)}")
+
+    for idx, (kind, lo, hi, lbl) in enumerate(parsed_buckets):
+        lbl_sql = escape_sql_literal(lbl)
+        if kind == "below" and hi is not None:
+            when_lines.append(f"        WHEN {col_expr} <= {hi:g} THEN {lbl_sql}")
+        elif kind == "above" and lo is not None:
+            when_lines.append(f"        WHEN {col_expr} >= {lo:g} THEN {lbl_sql}")
+        elif kind == "range" and lo is not None and hi is not None:
+            # Close integer-adjacent decimal gaps cleanly (e.g. 0..4 followed by 5..9 -> `< 5`)
+            next_lo = parsed_buckets[idx + 1][1] if (idx + 1 < len(parsed_buckets)) else None
+            if next_lo is not None and next_lo > hi and (next_lo - hi) <= 1.0:
+                when_lines.append(f"        WHEN {col_expr} >= {lo:g} AND {col_expr} < {next_lo:g} THEN {lbl_sql}")
+            else:
+                when_lines.append(f"        WHEN {col_expr} >= {lo:g} AND {col_expr} <= {hi:g} THEN {lbl_sql}")
+    when_lines.append(f"        ELSE {escape_sql_literal(config.missing_value_label)}")
+
+    case_expr = "CASE\n" + "\n".join(when_lines) + f"\n    END AS {quote_ident(alias_raw)}"
+
+    spec = copy.deepcopy(base_spec) if base_spec is not None else parse_nl_deterministic(user_text, available_fields, config=config)
+    switch_notes: List[str] = []
+    if re.search(r"\b(?:use\s+load[_\s]?kw|switch\s+to\s+load[_\s]?kw|converted\s+load)\b", low_all):
+        switched = False
+        for f in spec.filters:
+            if f["field"].upper() == "LOAD":
+                f["field"] = "LOAD_KW"
+                switched = True
+        if switched:
+            switch_notes.append("Switched `LOAD` → **`LOAD_KW`**.")
+
+    # Drop a conflicting lower-bound filter on the same column if user requested a bucket starting below it (e.g. 0 to 4KW vs >= 5)
+    dropped_filters: List[str] = []
+    if lows:
+        min_bucket_lo = min(lows)
+        kept_filters: List[Dict[str, Any]] = []
+        for f in spec.filters:
+            if (
+                f["field"].upper() == src_col.upper()
+                and str(f.get("op", "")).upper() in {">=", ">"}
+                and isinstance(f.get("value"), (int, float))
+                and float(f["value"]) > min_bucket_lo
+            ):
+                dropped_filters.append(f"`{f['field']} {f['op']} {float(f['value']):g}`")
+                continue
+            kept_filters.append(f)
+        spec.filters = kept_filters
+
+    # Build SELECT, WHERE, GROUP BY
+    row_dims = list(spec.row_fields) if spec.row_fields else ([upper_avail["DISCOM"]] if "DISCOM" in upper_avail else [])
+    if spec.col_field and spec.col_field not in row_dims:
+        row_dims.append(spec.col_field)
+    if not spec.value_fields:
+        fb = upper_avail.get("ACCT_ID") or available_fields[0]
+        spec.value_fields = [{"field": fb, "agg": "COUNT (Records)", "label": make_value_label(fb, "COUNT (Records)")}]
+
+    sel_parts = [quote_ident(d) for d in row_dims] + [case_expr]
+    for v in spec.value_fields:
+        fn, ag = v["field"], v["agg"].upper()
+        al = quote_ident(v.get("alias") or re.sub(r"[^A-Za-z0-9_]+", "_", v["label"]).strip("_"))
+        if "DISTINCT" in ag:
+            sel_parts.append(f"COUNT(DISTINCT NULLIF(TRIM(CAST({quote_ident(fn)} AS VARCHAR)), '')) AS {al}")
+        elif "COUNT" in ag:
+            sel_parts.append(f"COUNT(*) AS {al}")
+        elif "AVG" in ag or "MEAN" in ag:
+            sel_parts.append(f"AVG(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+        elif "MIN" in ag:
+            sel_parts.append(f"MIN(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+        elif "MAX" in ag:
+            sel_parts.append(f"MAX(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+        else:
+            sel_parts.append(f"SUM(TRY_CAST({quote_ident(fn)} AS DOUBLE)) AS {al}")
+
+    where_lines: List[str] = []
+    for f in spec.filters:
+        qf, fop, fval = quote_ident(f["field"]), str(f["op"]).upper(), f["value"]
+        if fop in {">=", "<=", ">", "<"}:
+            where_lines.append(f"TRY_CAST({qf} AS DOUBLE) {fop} {float(fval):g}")
+        elif fop == "LIKE":
+            where_lines.append(f"{qf} ILIKE {escape_sql_literal('%' + str(fval) + '%')}")
+        elif fop in {"IN", "NOT IN"}:
+            items = ", ".join(escape_sql_literal(x) for x in (fval if isinstance(fval, list) else [fval]))
+            where_lines.append(f"{qf} {fop} ({items})")
+        elif fop in {"IS NULL", "IS NOT NULL"}:
+            where_lines.append(f"NULLIF(TRIM(CAST({qf} AS VARCHAR)), '') {fop}")
+        else:
+            where_lines.append(f"{qf} {fop} {escape_sql_literal(fval)}")
+
+    group_cols = [quote_ident(d) for d in row_dims] + [quote_ident(alias_raw)]
+    sql = (
+        "SELECT\n    "
+        + ",\n    ".join(sel_parts)
+        + "\nFROM master_data"
+        + (("\nWHERE " + "\n  AND ".join(where_lines)) if where_lines else "")
+        + f"\nGROUP BY {', '.join(group_cols)}\nORDER BY {', '.join(str(i + 1) for i in range(len(group_cols)))}"
+    )
+
+    msg_parts = switch_notes + [
+        f"Created derived range field **`{alias_raw}`** from **`{src_col}`** with {len(parsed_buckets)} bucket(s): "
+        + ", ".join(f"`{b[3]}`" for b in parsed_buckets)
+        + " (NULL / negative values → `'-'`)."
+    ]
+    if dropped_filters:
+        msg_parts.append(
+            f"Removed conflicting filter {', '.join(dropped_filters)} so lower buckets (like `{parsed_buckets[0][3]}`) are not excluded. "
+            f"Reply if you want it re-applied."
+        )
+    msg_parts.append("Review the **Draft SQL** below and click **Run Final SQL** when ready.")
+    spec.parser_used = "offline-range-bucket"
+    return AgentTurnResult(
+        reply="\n\n".join(msg_parts),
+        draft_sql=sql,
+        spec=spec,
+        action="chat",
+        provider_used="offline-agent",
+    )
+
+
 def _apply_offline_refinement(
     user_text: str,
     spec: NLQuerySpec,
@@ -545,12 +753,17 @@ def _apply_offline_refinement(
     changed = False
 
     if re.search(r"\b(?:use\s+load[_\s]?kw|switch\s+to\s+load[_\s]?kw|converted\s+load)\b", low):
+        switched_load = False
         for f in spec.filters:
             if f["field"].upper() == "LOAD":
                 f["field"] = "LOAD_KW"
+                switched_load = True
                 changed = True
-        if changed:
-            return True, "Switched filter from raw `LOAD` to MRI-standard **`LOAD_KW`**.", []
+        if switched_load:
+            notes.append("Switched filter from raw `LOAD` to MRI-standard **`LOAD_KW`**.")
+            # Return immediately only if there are no additional refinement clauses in the same message
+            if not re.search(r"\b(?:make|create|add|split|group|filter|where|top|limit|also|show|include)\b", low):
+                return True, " ".join(notes), []
 
     if re.search(r"\b(?:uppercase\s+flags?|use\s+uppercase|fix\s+case)\b", low):
         for f in spec.filters:
@@ -752,6 +965,17 @@ def run_agent_turn(
         state.last_provider = smart_billed.provider_used
         state.messages.append({"role": "assistant", "content": smart_billed.reply})
         return smart_billed
+
+    # 2b. Smart offline custom numeric range-bucket handler (e.g. LOAD_RANGE)
+    smart_range = _build_offline_range_bucket_sql(msg, state.spec, available_fields, config)
+    if smart_range is not None:
+        if fallback_note:
+            smart_range.reply = f"*(Offline mode — {fallback_note})*\n\n" + smart_range.reply
+        state.spec = smart_range.spec
+        state.draft_sql = smart_range.draft_sql
+        state.last_provider = smart_range.provider_used
+        state.messages.append({"role": "assistant", "content": smart_range.reply})
+        return smart_range
 
     # 3. Offline conversational refinement
     if state.spec is not None and state.spec.row_fields:
